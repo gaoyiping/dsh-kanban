@@ -1,4 +1,4 @@
-# 项目看板（@local/dsh-kanban）
+# 项目看板（dsh-kanban）
 
 按工作区保存在本地 SQLite 的看板：每个会话多出「项目看板」标签页，agent 通过 `kanban` 工具读写，新会话自动带上进度摘要。
 

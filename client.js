@@ -1079,7 +1079,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
       }, KanbanView))
       ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
         name: 'plugins.bundle.config',
-        key: '@local/dsh-kanban',
+        key: 'dsh-kanban',
         locale: 'kanban',
         inject: () => ({
           call: (method, payload, signal) => rpcCall(method, payload, signal),

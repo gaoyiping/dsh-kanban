@@ -1,4 +1,4 @@
 - insert:
     - id: dsh-kanban
-      name: '@local/dsh-kanban'
+      name: 'dsh-kanban'
       config: {}
