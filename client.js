@@ -44,6 +44,7 @@ window.__ModuleLoader__.load({
       'history.priority': '优先级',
       'field.note': '内容',
       'field.subtasks': '子任务',
+      'field.decisions': '决策历史',
       'filter.label': '按状态筛选（可多选）',
       'filter.title': '状态',
       'filter.trigger': '筛选',
@@ -129,6 +130,7 @@ window.__ModuleLoader__.load({
       'history.priority': 'Priority',
       'field.note': 'Content',
       'field.subtasks': 'Subtasks',
+      'field.decisions': 'Decision history',
       'filter.label': 'Filter by status (multi-select)',
       'filter.title': 'Status',
       'filter.trigger': 'Filter',
@@ -314,6 +316,11 @@ window.__ModuleLoader__.load({
 .dsh-kanban-subtask-mark { width: 16px; text-align: center; color: var(--dsw-alias-label-tertiary); }
 .dsh-kanban-subtask-mark-done { color: var(--dsw-alias-state-success-primary); }
 .dsh-kanban-subtask-done { color: var(--dsw-alias-label-tertiary); text-decoration: line-through; }
+.dsh-kanban-decisions { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.dsh-kanban-decision-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.dsh-kanban-decision { padding: 6px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); border-left: 3px solid var(--dsw-alias-state-success-primary, #22c55e); }
+.dsh-kanban-decision-text { overflow-wrap: anywhere; white-space: pre-wrap; }
+.dsh-kanban-decision-qa { color: var(--dsw-alias-label-secondary); font-size: 11px; overflow-wrap: anywhere; white-space: pre-wrap; margin-top: 2px; }
 .dsh-kanban-icon-btn { font: inherit; line-height: 1; color: var(--dsw-alias-label-tertiary); background: transparent; border: 0; border-radius: 6px; padding: 3px 7px; cursor: pointer; }
 .dsh-kanban-icon-btn:hover:not(:disabled) { color: var(--dsw-alias-state-error-primary); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); }
 .dsh-kanban-icon-btn:disabled { opacity: 0.5; cursor: default; }
@@ -460,6 +467,16 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
               }),
             ),
           ),
+          (item && item.decisions && item.decisions.length > 0) ? h('div', { className: 'dsh-kanban-decisions' },
+            h('span', { className: 'dsh-kanban-section-title' }, t('field.decisions')),
+            h('ul', { className: 'dsh-kanban-decision-list' },
+              item.decisions.map((decision) => h('li', { key: decision.id, className: 'dsh-kanban-decision' },
+                h('div', { className: 'dsh-kanban-decision-text' }, decision.decision),
+                decision.question ? h('div', { className: 'dsh-kanban-decision-qa' }, '问：' + decision.question) : null,
+                decision.answer ? h('div', { className: 'dsh-kanban-decision-qa' }, '答：' + decision.answer) : null,
+              )),
+            ),
+          ) : null,
         ),
       )
     }

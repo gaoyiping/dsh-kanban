@@ -65,6 +65,17 @@ CREATE TABLE IF NOT EXISTS subtasks (
   done_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS subtasks_item ON subtasks(item_id, position);
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  domain_key TEXT NOT NULL,
+  question TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL,
+  session_id TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS decisions_item ON decisions(item_id, created_at);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -247,15 +258,22 @@ function listItems(db, domainKey) {
   const rows = db.prepare('SELECT id, title, status, note, priority, position, created_at, updated_at, closed_at FROM items WHERE domain_key = ?').all(domainKey)
   const order = new Map(readStatuses(db).map((entry, index) => [entry.key, index]))
   const subtasks = listSubtasksByDomain(db, domainKey)
+  const decisions = listDecisionsByDomain(db, domainKey)
   return rows.map(toItem).sort((a, b) =>
     (order.get(a.status) ?? 9) - (order.get(b.status) ?? 9)
     || a.position - b.position
-    || a.id - b.id).map((item) => withSubtasks(item, subtasks.get(item.id)))
+    || a.id - b.id).map((item) => {
+      const ds = decisions.get(item.id) ?? []
+      return { ...withSubtasks(item, subtasks.get(item.id)), decisions: ds, decisionCount: ds.length }
+    })
 }
 
 function getItem(db, domainKey, id) {
   const row = db.prepare('SELECT id, title, status, note, priority, position, created_at, updated_at, closed_at FROM items WHERE domain_key = ? AND id = ?').get(domainKey, id)
-  return row ? withSubtasks(toItem(row), listSubtasksByItem(db, id)) : null
+  if (!row) return null
+  const item = withSubtasks(toItem(row), listSubtasksByItem(db, id))
+  const decisions = listDecisionsByItem(db, id)
+  return { ...item, decisions, decisionCount: decisions.length }
 }
 
 function toSubtask(row) {
@@ -292,6 +310,64 @@ function withSubtasks(item, subtasks) {
     subtaskTotal: list.length,
     subtaskDone: list.filter((subtask) => subtask.done).length,
   }
+}
+
+function toDecision(row) {
+  return {
+    id: Number(row.id),
+    itemId: Number(row.item_id),
+    question: row.question,
+    answer: row.answer,
+    decision: row.decision,
+    sessionId: row.session_id,
+    createdAt: Number(row.created_at),
+  }
+}
+
+function listDecisionsByItem(db, itemId) {
+  return db.prepare('SELECT id, item_id, question, answer, decision, session_id, created_at FROM decisions WHERE item_id = ? ORDER BY created_at, id').all(itemId).map(toDecision)
+}
+
+function listDecisionsByDomain(db, domainKey) {
+  const rows = db.prepare('SELECT id, item_id, question, answer, decision, session_id, created_at FROM decisions WHERE domain_key = ? ORDER BY created_at, id').all(domainKey)
+  const map = new Map()
+  for (const row of rows) {
+    const decision = toDecision(row)
+    const list = map.get(decision.itemId)
+    if (list) list.push(decision)
+    else map.set(decision.itemId, [decision])
+  }
+  return map
+}
+
+function addDecision(db, domainKey, id, input, sessionId) {
+  const decision = cleanNote(input.decision)
+  if (decision === '') throw new KanbanError('kanban/bad-request', '决策内容不能为空')
+  const question = cleanNote(input.question)
+  const answer = cleanNote(input.answer)
+  const existing = getItem(db, domainKey, id)
+  if (!existing) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
+  const at = Date.now()
+  return withTransaction(db, () => {
+    db.prepare('INSERT INTO decisions (item_id, domain_key, question, answer, decision, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, domainKey, question, answer, decision, sessionId ?? null, at)
+    addEvent(db, id, domainKey, 'decision', null, decision, sessionId, at)
+    touchItem(db, domainKey, id, at)
+    return getItem(db, domainKey, id)
+  })
+}
+
+function deleteDecision(db, domainKey, decisionId, sessionId) {
+  const row = db.prepare('SELECT id, item_id, decision FROM decisions WHERE domain_key = ? AND id = ?').get(domainKey, decisionId)
+  if (!row) throw new KanbanError('kanban/not-found', `决策 #${decisionId} 不存在`)
+  const itemId = Number(row.item_id)
+  const at = Date.now()
+  return withTransaction(db, () => {
+    db.prepare('DELETE FROM decisions WHERE domain_key = ? AND id = ?').run(domainKey, decisionId)
+    addEvent(db, itemId, domainKey, 'decision', null, `删除决策「${oneLine(row.decision, 80)}」`, sessionId, at)
+    touchItem(db, domainKey, itemId, at)
+    return getItem(db, domainKey, itemId)
+  })
 }
 
 function countByStatus(items) {
@@ -610,6 +686,14 @@ function formatItemDetail(item, events, statuses) {
     for (const subtask of item.subtasks) lines.push(`- [${subtask.done ? 'x' : ' '}] #${subtask.id} ${subtask.title}`)
   }
   lines.push(`创建 ${formatTime(item.createdAt)} · 更新 ${formatTime(item.updatedAt)}${item.closedAt ? ` · 收口 ${formatTime(item.closedAt)}` : ''}`)
+  if (item.decisions && item.decisions.length > 0) {
+    lines.push(`决策历史（${item.decisions.length}，最新在末）：`)
+    for (const decision of item.decisions) {
+      lines.push(`- [${formatTime(decision.createdAt)}] #${decision.id} ${decision.decision}`)
+      if (decision.question) lines.push(`    问：${oneLine(decision.question, 200)}`)
+      if (decision.answer) lines.push(`    答：${oneLine(decision.answer, 200)}`)
+    }
+  }
   if (events.length > 0) {
     lines.push('最近变更：')
     for (const event of events.slice(0, MAX_EVENT_LINES)) lines.push(`- ${formatTime(event.at)} ${describeEvent(event, statuses)}`)
@@ -662,12 +746,12 @@ function rpcError(code, message) {
 function buildTool(ctx, db) {
   return {
     name: 'kanban',
-    description: 'Read and update the current workspace\'s kanban board (local SQLite, columns keyed decide, doing, backlog, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. "note" appends one progress line; "update" replaces the whole note. Subtasks hang under one item and only carry a done flag; they have no column of their own. Moving an item to done completes its open subtasks. The board is scoped to the session\'s workspace directory.',
+    description: 'Read and update the current workspace\'s kanban board (local SQLite, columns keyed decide, doing, backlog, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review; "get" returns the full decision history. Subtasks hang under one item and only carry a done flag; they have no column of their own. Moving an item to done completes its open subtasks. The board is scoped to the session\'s workspace directory.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'get', 'add', 'update', 'move', 'note', 'delete', 'move_many', 'delete_many', 'subtask_add', 'subtask_toggle', 'subtask_rename', 'subtask_delete'], description: 'Operation to perform.' },
+        action: { type: 'string', enum: ['list', 'get', 'add', 'update', 'move', 'note', 'decide', 'decision_delete', 'delete', 'move_many', 'delete_many', 'subtask_add', 'subtask_toggle', 'subtask_rename', 'subtask_delete'], description: 'Operation to perform.' },
         id: { type: 'integer', description: 'Item id. Required for get, update, move, note, delete, and subtask_add (the parent item).' },
         ids: { type: 'array', items: { type: 'integer' }, description: 'Item ids. Required for move_many and delete_many.' },
         title: { type: 'string', description: 'Item title. Required for add; optional for update.' },
@@ -675,6 +759,10 @@ function buildTool(ctx, db) {
         note: { type: 'string', description: 'Note text. For add: initial note. For update: replaces the whole note.' },
         priority: { type: 'string', enum: ['high', 'medium', 'low', ''], description: 'Optional priority: high/medium/low; omit or pass an empty string to clear it. Items without a priority show none.' },
         text: { type: 'string', description: 'One progress line. Required for note; appended to the item note.' },
+        question: { type: 'string', description: 'For decide: the question/context that was asked (optional but recommended).' },
+        answer: { type: 'string', description: 'For decide: the user\'s answer (optional but recommended).' },
+        decision: { type: 'string', description: 'For decide: the generated decision statement. Required for decide; appended to the item decision history.' },
+        decision_id: { type: 'integer', description: 'Decision id. Required for decision_delete.' },
         filter: { type: 'string', enum: ['decide', 'doing', 'backlog', 'done'], description: 'Optional status filter for list.' },
         subtask: { type: 'integer', description: 'Subtask id. Required for subtask_toggle, subtask_rename, subtask_delete.' },
         done: { type: 'boolean', description: 'Target done flag for subtask_toggle; omit to toggle.' },
@@ -726,6 +814,16 @@ function buildTool(ctx, db) {
           touchDomain(db, domainKey, workspacePath, title)
           const item = appendNote(db, domainKey, requireId(args.id), args.text, sessionId)
           return `已给 #${item.id} 追加进度：${oneLine(args.text, 120)}`
+        }
+        case 'decide': {
+          touchDomain(db, domainKey, workspacePath, title)
+          const item = addDecision(db, domainKey, requireId(args.id), args, sessionId)
+          return `已给 #${item.id} 记录决策（共 ${item.decisionCount} 条）：${oneLine(args.decision, 120)}`
+        }
+        case 'decision_delete': {
+          touchDomain(db, domainKey, workspacePath, title)
+          const item = deleteDecision(db, domainKey, requireId(args.decision_id), sessionId)
+          return `已删除决策，#${item.id} 现有决策 ${item.decisionCount} 条`
         }
         case 'delete': {
           const item = deleteItem(db, domainKey, requireId(args.id))
@@ -807,6 +905,16 @@ function buildRpcHandler(ctx, db) {
         case 'note': {
           touchDomain(db, domainKey, workspacePath, title)
           const item = appendNote(db, domainKey, requireId(request.id), request.text, sessionId)
+          return ok({ item, snapshot: snapshot() })
+        }
+        case 'decide': {
+          touchDomain(db, domainKey, workspacePath, title)
+          const item = addDecision(db, domainKey, requireId(request.id), request, sessionId)
+          return ok({ item, snapshot: snapshot() })
+        }
+        case 'decision_delete': {
+          touchDomain(db, domainKey, workspacePath, title)
+          const item = deleteDecision(db, domainKey, requireId(request.decision_id), sessionId)
           return ok({ item, snapshot: snapshot() })
         }
         case 'delete': {

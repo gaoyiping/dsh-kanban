@@ -13,7 +13,7 @@
 ## 数据
 
 - 一个 SQLite 文件：默认 `DSH_HOME/kanban/kanban.db`，可在 `cordis.patch.yml` 用 `config.dbPath` 改。
-- 表：`domains`（工作区）、`items`（条目）、`subtasks`（子任务）、`item_events`（变更历史）、`settings`（状态名称/顺序/颜色）。
+- 表：`domains`（工作区）、`items`（条目）、`subtasks`（子任务）、`decisions`（决策历史）、`item_events`（变更历史）、`settings`（状态名称/顺序/颜色）。
 - 状态键固定为 `decide` / `doing` / `backlog` / `done`，默认显示名 待处理 / 进行中 / 待验收 / 已完成。
 - 按会话所属工作区路径分域，互不交叉；停用插件后数据保留。
 
@@ -27,6 +27,8 @@
 | `update` | 改标题 / 整段替换备注 / 改优先级（空串清空） | `id` |
 | `move` | 改状态 | `id`、`status` |
 | `note` | 追加一行进度 | `id`、`text` |
+| `decide` | 追加一条决策（问题/回答/决策），构成决策历史，供派助手/验收/回顾 | `id`、`decision`（`question`/`answer` 可选） |
+| `decision_delete` | 删除一条决策 | `decision_id` |
 | `delete` | 删除条目 | `id` |
 | `move_many` | 批量改状态（最多 2000 条） | `ids`、`status` |
 | `delete_many` | 批量删除（最多 2000 条） | `ids` |
