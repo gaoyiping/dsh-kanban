@@ -5,8 +5,10 @@ window.__ModuleLoader__.load({
     const ReactDOM = require('react-dom')
     const h = React.createElement
     const CHANNEL = '/kanban'
-    const STATUSES = ['decide', 'doing', 'backlog', 'done']
-    const PRIORITIES = ['high', 'medium', 'low']
+    const STATUSES = ['decide', 'todo', 'doing', 'review', 'done']
+    const FLAGS = ['pause', 'shelve', 'reject']
+    const SUSPENDED_FLAGS = ['pause', 'shelve']
+    const isSuspendedFlag = (flag) => SUSPENDED_FLAGS.includes(flag)
     const PAGE = 50
 
     const zh = {
@@ -16,9 +18,10 @@ window.__ModuleLoader__.load({
       'header.refresh': '刷新',
       'header.add': '新建条目',
       'header.empty': '这个工作区还没有条目，点「新建条目」添加第一条。',
-      'status.decide': '待处理',
+      'status.decide': '待拍板',
+      'status.todo': '待立项',
       'status.doing': '进行中',
-      'status.backlog': '待验收',
+      'status.review': '待验收',
       'status.done': '已完成',
       'settings.title': '看板',
       'settings.statuses': '状态',
@@ -29,19 +32,22 @@ window.__ModuleLoader__.load({
       'settings.moveDown': '下移',
       'settings.save': '保存',
       'settings.saved': '已保存',
-      'settings.hint': '名称、顺序和颜色只影响显示；拖拽、批量变更和 agent 工具仍按这四个状态工作。',
+      'settings.hint': '名称、顺序和颜色只影响显示；拖拽、批量变更和 agent 工具仍按这五个状态工作。',
       'column.empty': '暂无',
       'card.open': '点击编辑',
       'editor.new': '新建条目',
       'editor.edit': '编辑条目',
       'field.title': '标题',
       'field.status': '状态',
-      'field.priority': '优先级',
-      'priority.none': '无',
-      'priority.high': '高',
-      'priority.medium': '中',
-      'priority.low': '低',
-      'history.priority': '优先级',
+      'field.flag': '处置标记',
+      'flag.none': '无',
+      'flag.pause': '暂缓',
+      'flag.shelve': '搁置',
+      'flag.reject': '不做',
+      'field.parent': '父任务',
+      'parent.root': '无（顶层任务）',
+      'show.suspended': '显示已挂起',
+      'tree.toggle': '展开/收起子任务',
       'field.note': '内容',
       'field.subtasks': '子任务',
       'field.decisions': '决策历史',
@@ -84,6 +90,7 @@ window.__ModuleLoader__.load({
       'history.status': '状态',
       'history.titleChange': '标题',
       'history.note': '修改内容',
+      'history.flag': '处置标记',
       'history.append': '追加进度',
       'history.subtask': '子任务',
       'subtask.label': '子任务',
@@ -102,9 +109,10 @@ window.__ModuleLoader__.load({
       'header.refresh': 'Refresh',
       'header.add': 'New item',
       'header.empty': 'No items in this workspace yet. Click "New item" to add the first one.',
-      'status.decide': 'To do',
+      'status.decide': 'Needs decision',
+      'status.todo': 'To plan',
       'status.doing': 'In progress',
-      'status.backlog': 'To review',
+      'status.review': 'To review',
       'status.done': 'Done',
       'settings.title': 'Board',
       'settings.statuses': 'Statuses',
@@ -115,19 +123,22 @@ window.__ModuleLoader__.load({
       'settings.moveDown': 'Move down',
       'settings.save': 'Save',
       'settings.saved': 'Saved',
-      'settings.hint': 'Name, order and color only change what is displayed; drag and drop, batch changes and the agent tool still work on these four statuses.',
+      'settings.hint': 'Name, order and color only change what is displayed; drag and drop, batch changes and the agent tool still work on these five statuses.',
       'column.empty': 'Empty',
       'card.open': 'Click to edit',
       'editor.new': 'New item',
       'editor.edit': 'Edit item',
       'field.title': 'Title',
       'field.status': 'Status',
-      'field.priority': 'Priority',
-      'priority.none': 'None',
-      'priority.high': 'High',
-      'priority.medium': 'Medium',
-      'priority.low': 'Low',
-      'history.priority': 'Priority',
+      'field.flag': 'Flag',
+      'flag.none': 'None',
+      'flag.pause': 'On hold',
+      'flag.shelve': 'Shelved',
+      'flag.reject': "Won't do",
+      'field.parent': 'Parent',
+      'parent.root': 'None (top-level item)',
+      'show.suspended': 'Show suspended',
+      'tree.toggle': 'Expand/collapse subtasks',
       'field.note': 'Content',
       'field.subtasks': 'Subtasks',
       'field.decisions': 'Decision history',
@@ -170,6 +181,7 @@ window.__ModuleLoader__.load({
       'history.status': 'Status',
       'history.titleChange': 'Title',
       'history.note': 'Content updated',
+      'history.flag': 'Flag',
       'history.append': 'Progress',
       'history.subtask': 'Subtask',
       'subtask.label': 'Subtasks',
@@ -218,13 +230,15 @@ window.__ModuleLoader__.load({
 .dsh-kanban-btn:focus-visible, .dsh-kanban-card:focus-visible, .dsh-kanban-input:focus-visible, .dsh-kanban-textarea:focus-visible, .dsh-kanban-select:focus-visible, .dsh-kanban-search:focus-visible, .dsh-kanban-chip:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 60%, transparent); outline-offset: 1px; }
 .dsh-kanban-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dsh-kanban-status-color, var(--dsw-alias-label-tertiary)); }
 .dsh-kanban-dot-decide { background: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label)); }
+.dsh-kanban-dot-todo { background: var(--dsw-alias-label-tertiary); }
 .dsh-kanban-dot-doing { background: var(--dsw-alias-state-business-primary); }
-.dsh-kanban-dot-backlog { background: var(--dsw-alias-label-tertiary); }
+.dsh-kanban-dot-review { background: #a855f7; }
 .dsh-kanban-dot-done { background: var(--dsw-alias-state-success-primary); }
 .dsh-kanban-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 999px; border: 0.5px solid color-mix(in srgb, var(--dsh-kanban-status-color, var(--dsw-alias-label-secondary)) 30%, transparent); background: color-mix(in srgb, var(--dsh-kanban-status-color, var(--dsw-alias-label-secondary)) 12%, transparent); color: var(--dsh-kanban-status-color, var(--dsw-alias-label-secondary)); white-space: nowrap; flex: none; }
 .dsh-kanban-badge-decide { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 30%, transparent); }
+.dsh-kanban-badge-todo { color: var(--dsw-alias-label-secondary); }
 .dsh-kanban-badge-doing { color: var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent); }
-.dsh-kanban-badge-backlog { color: var(--dsw-alias-label-secondary); }
+.dsh-kanban-badge-review { color: #a855f7; background: color-mix(in srgb, #a855f7 12%, transparent); border-color: color-mix(in srgb, #a855f7 30%, transparent); }
 .dsh-kanban-badge-done { color: var(--dsw-alias-state-success-primary); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 30%, transparent); }
 .dsh-kanban-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l1); border-radius: 12px; }
 .dsh-kanban-filter-wrap { position: relative; display: inline-flex; }
@@ -241,10 +255,11 @@ window.__ModuleLoader__.load({
 .dsh-kanban-filter-name { flex: 1; white-space: nowrap; }
 .dsh-kanban-filter-count { color: var(--dsw-alias-label-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .dsh-kanban-filters .dsh-kanban-batch-count { margin-left: 0; }
-.dsh-kanban-priority { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 6px; border-radius: 5px; flex: none; color: var(--dsw-alias-label-secondary); background: color-mix(in srgb, var(--dsw-alias-label-secondary) 12%, transparent); }
-.dsh-kanban-priority-high { color: var(--dsw-alias-state-error-primary); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent); }
-.dsh-kanban-priority-medium { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 14%, transparent); }
-.dsh-kanban-dialog-head .dsh-kanban-priority { line-height: 18px; }
+.dsh-kanban-flag { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 6px; border-radius: 5px; flex: none; color: var(--dsw-alias-label-secondary); background: color-mix(in srgb, var(--dsw-alias-label-secondary) 12%, transparent); white-space: nowrap; }
+.dsh-kanban-flag-pause { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 14%, transparent); }
+.dsh-kanban-flag-shelve { color: var(--dsw-alias-label-secondary); }
+.dsh-kanban-flag-reject { color: var(--dsw-alias-state-error-primary); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent); }
+.dsh-kanban-dialog-head .dsh-kanban-flag { line-height: 18px; }
 .dsh-kanban-chip { font: inherit; color: var(--dsw-alias-label-secondary); background: transparent; border: 0.5px solid var(--dsw-alias-border-l1); border-radius: 999px; padding: 3px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: background 0.15s, border-color 0.15s, color 0.15s; }
 .dsh-kanban-chip:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); }
 .dsh-kanban-chip-on { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); border-color: var(--dsw-alias-brand-primary); font-weight: 600; }
@@ -256,6 +271,10 @@ window.__ModuleLoader__.load({
 .dsh-kanban-search:focus { border-color: var(--dsw-alias-brand-primary); }
 .dsh-kanban-search::placeholder { color: var(--dsw-alias-label-tertiary); }
 .dsh-kanban-list { display: flex; flex-direction: column; gap: 8px; border-radius: 12px; padding: 0; }
+.dsh-kanban-node { display: flex; flex-direction: column; gap: 8px; }
+.dsh-kanban-children { display: flex; flex-direction: column; gap: 8px; margin-left: 18px; padding-left: 10px; border-left: 2px solid var(--dsw-alias-border-l1); }
+.dsh-kanban-expand { font: inherit; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: transparent; border: 0.5px solid var(--dsw-alias-border-l1); border-radius: 999px; padding: 0 8px; cursor: pointer; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dsh-kanban-expand:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); }
 .dsh-kanban-more { padding: 6px 0 2px; text-align: center; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
 .dsh-kanban-card { background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l1); border-radius: 12px; padding: 10px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
 .dsh-kanban-card:hover { background: var(--dsw-alias-card-fill-hover, var(--dsw-alias-bg-layer-2)); border-color: var(--dsw-alias-border-l2); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08); }
@@ -292,7 +311,7 @@ window.__ModuleLoader__.load({
 .dsh-kanban-section-title { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
 .dsh-kanban-section-count { font-size: 11px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
 .dsh-kanban-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 10px; }
-.dsh-kanban-form-grid-3 { grid-template-columns: minmax(0, 1fr) 84px 84px; }
+.dsh-kanban-form-grid-3 { grid-template-columns: minmax(0, 1fr) 150px 150px; }
 .dsh-kanban-field-wide { grid-column: 1 / -1; }
 @media (max-width: 560px) { .dsh-kanban-form-grid, .dsh-kanban-form-grid-3 { grid-template-columns: minmax(0, 1fr); } }
 .dsh-kanban-field { display: flex; flex-direction: column; gap: 5px; }
@@ -316,6 +335,7 @@ window.__ModuleLoader__.load({
 .dsh-kanban-subtask-mark { width: 16px; text-align: center; color: var(--dsw-alias-label-tertiary); }
 .dsh-kanban-subtask-mark-done { color: var(--dsw-alias-state-success-primary); }
 .dsh-kanban-subtask-done { color: var(--dsw-alias-label-tertiary); text-decoration: line-through; }
+.dsh-kanban-parent { color: var(--dsw-alias-label-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .dsh-kanban-decisions { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .dsh-kanban-decision-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .dsh-kanban-decision { padding: 6px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); border-left: 3px solid var(--dsw-alias-state-success-primary, #22c55e); }
@@ -349,12 +369,15 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
     }
 
     function describeEvent(event, t) {
+      const statusName = (value) => t('status.' + (value === 'backlog' ? 'todo' : value))
+      const flagName = (value) => (value ? t('flag.' + value) : t('flag.none'))
       switch (event.kind) {
-        case 'created': return t('history.created') + (event.toValue ? `（${t('status.' + event.toValue)}）` : '')
-        case 'status': return `${t('history.status')}：${t('status.' + event.fromValue)} → ${t('status.' + event.toValue)}`
+        case 'created': return t('history.created') + (event.toValue ? `（${statusName(event.toValue)}）` : '')
+        case 'status': return `${t('history.status')}：${statusName(event.fromValue)} → ${statusName(event.toValue)}`
         case 'title': return `${t('history.titleChange')}：${event.fromValue || ''} → ${event.toValue || ''}`
         case 'note': return t('history.note')
-        case 'priority': return `${t('history.priority')}：${event.fromValue ? t('priority.' + event.fromValue) : t('priority.none')} → ${event.toValue ? t('priority.' + event.toValue) : t('priority.none')}`
+        case 'priority': return `优先级：${event.fromValue || '无'} → ${event.toValue || '无'}`
+        case 'flag': return `${t('history.flag')}：${flagName(event.fromValue)} → ${flagName(event.toValue)}`
         case 'append': return `${t('history.append')}：${event.toValue || ''}`
         case 'subtask': return `${t('history.subtask')}：${event.toValue || ''}`
         default: return String(event.kind)
@@ -362,25 +385,30 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
     }
 
     function Editor(props) {
-      const { t, mode, item, history, statuses, busy, onSave, onDelete, onClose, onCancelEdit, onSubtaskAdd, onSubtaskToggle, onSubtaskDelete } = props
+      const { t, mode, item, parent, children, statuses, busy, onSave, onChildAdd } = props
       const statusOptions = statuses && statuses.length > 0
         ? statuses
         : STATUSES.map((key) => ({ key, label: t('status.' + key), color: '' }))
+      const statusColor = (key) => {
+        const found = statusOptions.find((entry) => entry.key === key)
+        return found && found.color ? found.color : ''
+      }
       const [title, setTitle] = React.useState(item ? item.title : '')
       const [status, setStatus] = React.useState(item ? item.status : 'decide')
-      const [priority, setPriority] = React.useState(item ? (item.priority || '') : '')
+      const [flag, setFlag] = React.useState(item ? (item.flag || '') : '')
       const [note, setNote] = React.useState(item ? item.note : '')
-      const [newSubtask, setNewSubtask] = React.useState('')
+      const [newChild, setNewChild] = React.useState('')
       const [localError, setLocalError] = React.useState(null)
-      const [historyDialogOpen, setHistoryDialogOpen] = React.useState(false)
       const creatingRef = React.useRef(false)
 
       React.useEffect(() => {
-        if (item) setStatus(item.status)
-      }, [item ? item.status : null])
+        if (!item) return
+        setStatus(item.status)
+        setFlag(item.flag || '')
+      }, [item ? item.status : null, item ? item.flag : null])
 
       const commit = async (patch) => {
-        const draft = { mode, item, title, status, note, priority, ...patch }
+        const draft = { mode, item, title, status, note, flag, ...patch }
         if (!draft.title.trim()) {
           if (mode !== 'new') setLocalError(t('error.titleRequired'))
           return false
@@ -397,16 +425,19 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         }
         return onSave(draft)
       }
-      const addSubtask = async () => {
-        const text = newSubtask.trim()
+      const addChild = async () => {
+        const text = newChild.trim()
         if (!text || !item) return
-        const saved = await onSubtaskAdd(item.id, text)
-        if (saved) setNewSubtask('')
+        const saved = await onChildAdd(item.id, text)
+        if (saved) setNewChild('')
       }
 
       return h('div', { className: 'dsh-kanban-editor' },
         h('div', { className: 'dsh-kanban-dialog-scroll' },
           localError ? h('div', { className: 'dsh-kanban-error', role: 'alert' }, localError) : null,
+          item ? h('div', { className: 'dsh-kanban-parent' },
+            t('field.parent') + '：' + (parent ? `#${parent.id} ${parent.title}` : t('parent.root')),
+          ) : null,
           h('div', { className: 'dsh-kanban-form-grid dsh-kanban-form-grid-3' },
             h('label', { className: 'dsh-kanban-field' },
               h('span', { className: 'dsh-kanban-section-title' }, t('field.title')),
@@ -440,19 +471,19 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
               }, statusOptions.map((entry) => h('option', { key: entry.key, value: entry.key }, entry.label))),
             ),
             h('label', { className: 'dsh-kanban-field' },
-              h('span', { className: 'dsh-kanban-section-title' }, t('field.priority')),
+              h('span', { className: 'dsh-kanban-section-title' }, t('field.flag')),
               h('select', {
                 className: 'dsh-kanban-select',
-                value: priority,
+                value: flag,
                 disabled: busy,
                 onChange: (event) => {
                   const next = event.target.value
-                  setPriority(next)
-                  commit({ priority: next })
+                  setFlag(next)
+                  commit({ flag: next })
                 },
               },
-                h('option', { value: '' }, ''),
-                PRIORITIES.map((key) => h('option', { key, value: key }, t('priority.' + key))),
+                h('option', { value: '' }, t('flag.none')),
+                FLAGS.map((key) => h('option', { key, value: key }, t('flag.' + key))),
               ),
             ),
             h('label', { className: 'dsh-kanban-field dsh-kanban-field-wide' },
@@ -467,6 +498,39 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
               }),
             ),
           ),
+          item ? h('div', { className: 'dsh-kanban-section' },
+            h('div', { className: 'dsh-kanban-section-head' },
+              h('span', { className: 'dsh-kanban-section-title' }, t('field.subtasks')),
+              h('span', { className: 'dsh-kanban-section-count' }, `${item.subtaskDone}/${item.subtaskTotal}`),
+            ),
+            (children && children.length > 0)
+              ? h('ul', { className: 'dsh-kanban-subtasks' },
+                children.map((child) => h('li', { key: child.id, className: 'dsh-kanban-subtask' },
+                  h('span', { className: 'dsh-kanban-dot', style: { '--dsh-kanban-status-color': statusColor(child.status) } }),
+                  h('span', { className: 'dsh-kanban-card-id' }, `#${child.id}`),
+                  h('span', { className: 'dsh-kanban-subtask-title' + (child.status === 'done' ? ' dsh-kanban-subtask-done' : '') }, child.title),
+                  child.flag ? h('span', { className: 'dsh-kanban-flag dsh-kanban-flag-' + child.flag }, t('flag.' + child.flag)) : null,
+                )),
+              )
+              : h('div', { className: 'dsh-kanban-sub' }, t('view.emptySubtasks')),
+            h('div', { className: 'dsh-kanban-row' },
+              h('input', {
+                className: 'dsh-kanban-input dsh-kanban-input-inline',
+                type: 'text',
+                value: newChild,
+                placeholder: t('placeholder.subtask'),
+                disabled: busy,
+                onChange: (event) => setNewChild(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    addChild()
+                  }
+                },
+              }),
+              h('button', { type: 'button', className: 'dsh-kanban-btn', disabled: busy || !newChild.trim(), onClick: addChild }, t('action.addSubtask')),
+            ),
+          ) : null,
           (item && item.decisions && item.decisions.length > 0) ? h('div', { className: 'dsh-kanban-decisions' },
             h('span', { className: 'dsh-kanban-section-title' }, t('field.decisions')),
             h('ul', { className: 'dsh-kanban-decision-list' },
@@ -491,6 +555,8 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
       const [history, setHistory] = React.useState([])
       const [dragOver, setDragOver] = React.useState(null)
       const [filter, setFilter] = React.useState(STATUSES.slice())
+      const [showSuspended, setShowSuspended] = React.useState(false)
+      const [expanded, setExpanded] = React.useState(() => new Set())
       const [query, setQuery] = React.useState('')
       const [limit, setLimit] = React.useState(PAGE)
       const [checked, setChecked] = React.useState([])
@@ -538,6 +604,8 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         setHistory([])
         setError(null)
         setFilter(STATUSES.slice())
+        setShowSuspended(false)
+        setExpanded(new Set())
         setQuery('')
         setLimit(PAGE)
         setChecked([])
@@ -636,7 +704,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         const title = draft.title.trim()
         if (!title) return false
         if (draft.mode === 'new') {
-          const value = await run('add', { title, status: draft.status, note: draft.note, priority: draft.priority })
+          const value = await run('add', { title, status: draft.status, note: draft.note, flag: draft.flag || '' })
           if (value && value.item) {
             setSelected({ kind: 'edit', id: value.item.id })
             return true
@@ -645,18 +713,28 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         }
         const item = draft.item
         let saved = true
-        if (title !== item.title || draft.note !== item.note || (draft.priority || null) !== (item.priority || null)) {
-          saved = Boolean(await run('update', { id: item.id, title, note: draft.note, priority: draft.priority }))
+        if (title !== item.title || draft.note !== item.note) {
+          saved = Boolean(await run('update', { id: item.id, title, note: draft.note }))
         }
         if (saved && draft.status !== item.status) {
           saved = Boolean(await run('move', { id: item.id, status: draft.status }))
         }
+        if (saved && (draft.flag || '') !== (item.flag || '')) {
+          saved = Boolean(await run('flag', { id: item.id, flag: draft.flag || '' }))
+        }
         return saved
       }
 
-      const addSubtask = async (itemId, title) => Boolean(await run('subtask_add', { id: itemId, title }))
-      const toggleSubtask = async (subtaskId, done) => Boolean(await run('subtask_toggle', { subtask: subtaskId, done }))
-      const deleteSubtask = async (subtaskId) => Boolean(await run('subtask_delete', { subtask: subtaskId }))
+      const addChild = async (parentId, title) => {
+        const value = await run('add', { title, parent_id: parentId, status: 'todo' })
+        if (!value) return false
+        setExpanded((prev) => {
+          const next = new Set(prev)
+          next.add(parentId)
+          return next
+        })
+        return true
+      }
 
       const deleteItem = async (id) => {
         if (typeof window !== 'undefined' && !window.confirm(t('delete.confirm'))) return
@@ -690,7 +768,6 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
       }
 
       const items = board ? board.items : []
-      const counts = board ? board.counts : { decide: 0, doing: 0, backlog: 0, done: 0 }
       const statusList = board && Array.isArray(board.statuses) && board.statuses.length > 0
         ? board.statuses
         : STATUSES.map((key) => ({ key, label: t('status.' + key), color: '' }))
@@ -702,6 +779,20 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         const found = statusList.find((entry) => entry.key === key)
         return found && found.color ? found.color : ''
       }
+      const roots = items.filter((item) => item.parentId === null)
+      const childrenByParent = new Map()
+      for (const item of items) {
+        if (item.parentId === null) continue
+        const list = childrenByParent.get(item.parentId)
+        if (list) list.push(item)
+        else childrenByParent.set(item.parentId, [item])
+      }
+      const visibleKids = (item) => (childrenByParent.get(item.id) || []).filter((kid) => showSuspended || !isSuspendedFlag(kid.flag))
+      const scopedRoots = roots.filter((item) => showSuspended || !isSuspendedFlag(item.flag))
+      const suspendedCount = roots.filter((item) => isSuspendedFlag(item.flag)).length
+      const counts = {}
+      for (const entry of statusList) counts[entry.key] = 0
+      for (const item of scopedRoots) counts[item.status] = (counts[item.status] || 0) + 1
       const editingItem = selected && selected.kind !== 'new'
         ? items.find((item) => item.id === selected.id) || null
         : null
@@ -725,51 +816,89 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         setChecked((prev) => (value ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((entry) => entry !== id)))
       }
 
-      const renderCard = (item) => h('div', {
-        key: item.id,
-        className: 'dsh-kanban-card' + (checked.includes(item.id) ? ' dsh-kanban-card-checked' : ''),
-        draggable: true,
-        role: 'button',
-        tabIndex: 0,
-        title: t('card.open'),
-        onClick: () => {
-          if (batchMode) toggleChecked(item.id, !checked.includes(item.id))
-          else setSelected({ kind: 'edit', id: item.id })
-        },
-        onKeyDown: (event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
+      const toggleExpand = (id) => {
+        setExpanded((prev) => {
+          const next = new Set(prev)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }
+
+      const renderCard = (item) => {
+        const kids = visibleKids(item)
+        const searchOpen = Boolean(needle) && !selfMatch(item)
+        const isOpen = expanded.has(item.id) || searchOpen
+        return h('div', {
+          key: item.id,
+          className: 'dsh-kanban-card' + (checked.includes(item.id) ? ' dsh-kanban-card-checked' : ''),
+          draggable: true,
+          role: 'button',
+          tabIndex: 0,
+          title: t('card.open'),
+          onClick: () => {
             if (batchMode) toggleChecked(item.id, !checked.includes(item.id))
             else setSelected({ kind: 'edit', id: item.id })
-          }
+          },
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              if (batchMode) toggleChecked(item.id, !checked.includes(item.id))
+              else setSelected({ kind: 'edit', id: item.id })
+            }
+          },
+          onDragStart: (event) => {
+            event.dataTransfer.setData('text/plain', String(item.id))
+            event.dataTransfer.effectAllowed = 'move'
+          },
+          onDragEnd: () => setDragOver(null),
         },
-        onDragStart: (event) => {
-          event.dataTransfer.setData('text/plain', String(item.id))
-          event.dataTransfer.effectAllowed = 'move'
-        },
-        onDragEnd: () => setDragOver(null),
-      },
-        h('div', { className: 'dsh-kanban-card-head' },
-          batchMode ? h('input', {
-            type: 'checkbox',
-            className: 'dsh-kanban-card-check',
-            checked: checked.includes(item.id),
-            'aria-label': `#${item.id}`,
-            onClick: (event) => event.stopPropagation(),
-            onChange: (event) => toggleChecked(item.id, event.target.checked),
-            onKeyDown: (event) => event.stopPropagation(),
-          }) : null,
-          h('span', { className: 'dsh-kanban-badge', style: { '--dsh-kanban-status-color': statusColor(item.status) } },
-            h('span', { className: 'dsh-kanban-dot' }),
-            statusLabel(item.status),
+          h('div', { className: 'dsh-kanban-card-head' },
+            batchMode ? h('input', {
+              type: 'checkbox',
+              className: 'dsh-kanban-card-check',
+              checked: checked.includes(item.id),
+              'aria-label': `#${item.id}`,
+              onClick: (event) => event.stopPropagation(),
+              onChange: (event) => toggleChecked(item.id, event.target.checked),
+              onKeyDown: (event) => event.stopPropagation(),
+            }) : null,
+            h('span', { className: 'dsh-kanban-badge', style: { '--dsh-kanban-status-color': statusColor(item.status) } },
+              h('span', { className: 'dsh-kanban-dot' }),
+              statusLabel(item.status),
+            ),
+            h('span', { className: 'dsh-kanban-card-id' }, `#${item.id}`),
+            h('span', { className: 'dsh-kanban-card-title' }, item.title),
+            item.flag ? h('span', { className: 'dsh-kanban-flag dsh-kanban-flag-' + item.flag }, t('flag.' + item.flag)) : null,
+            kids.length > 0 && !searchOpen ? h('button', {
+              type: 'button',
+              className: 'dsh-kanban-expand',
+              'aria-expanded': isOpen,
+              title: t('tree.toggle'),
+              onClick: (event) => {
+                event.stopPropagation()
+                toggleExpand(item.id)
+              },
+              onKeyDown: (event) => event.stopPropagation(),
+              onDragStart: (event) => event.stopPropagation(),
+            }, `${isOpen ? '▾' : '▸'} ${t('subtask.label')} ${item.subtaskDone}/${item.subtaskTotal}`) : null,
+            h('span', { className: 'dsh-kanban-card-date' }, formatTime(item.updatedAt)),
           ),
-          h('span', { className: 'dsh-kanban-card-id' }, `#${item.id}`),
-          h('span', { className: 'dsh-kanban-card-title' }, item.title),
-          item.priority ? h('span', { className: 'dsh-kanban-priority dsh-kanban-priority-' + item.priority }, t('priority.' + item.priority)) : null,
-          h('span', { className: 'dsh-kanban-card-date' }, formatTime(item.updatedAt)),
-        ),
-        item.note ? h('div', { className: 'dsh-kanban-card-note' }, item.note) : null,
-      )
+          item.note ? h('div', { className: 'dsh-kanban-card-note' }, item.note) : null,
+        )
+      }
+
+      const renderNode = (item) => {
+        const kids = visibleKids(item)
+        const searchOpen = Boolean(needle) && !selfMatch(item)
+        const childList = needle && !selfMatch(item) ? kids.filter(subtreeMatch) : kids
+        return h('div', { key: item.id, className: 'dsh-kanban-node' },
+          renderCard(item),
+          (expanded.has(item.id) || searchOpen) && childList.length > 0
+            ? h('div', { className: 'dsh-kanban-children' }, childList.map(renderNode))
+            : null,
+        )
+      }
 
       const toggleFilter = (status) => {
         setFilter((prev) => (prev.includes(status) ? prev.filter((entry) => entry !== status) : [...prev, status]))
@@ -853,20 +982,27 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
             onChange: (event) => setQuery(event.target.value),
           }),
         ),
+        h('button', {
+          key: 'suspended',
+          type: 'button',
+          className: 'dsh-kanban-btn' + (showSuspended ? ' dsh-kanban-btn-active' : ''),
+          'aria-pressed': showSuspended,
+          onClick: () => setShowSuspended((value) => !value),
+        }, t('show.suspended') + (suspendedCount > 0 ? ` (${suspendedCount})` : '')),
         h('span', { className: 'dsh-kanban-spacer' }),
         batchMode ? renderBatchControls() : [
           h('button', { key: 'add', type: 'button', className: 'dsh-kanban-btn dsh-kanban-btn-info', onClick: () => setSelected({ kind: 'new' }), disabled: busy }, t('header.add')),
-          h('button', { key: 'batch', type: 'button', className: 'dsh-kanban-btn', onClick: () => { setBatchMode(true); setChecked([]); setMoveMenuOpen(false) }, disabled: busy || items.length === 0 }, t('batch.toggle')),
+          h('button', { key: 'batch', type: 'button', className: 'dsh-kanban-btn', onClick: () => { setBatchMode(true); setChecked([]); setMoveMenuOpen(false) }, disabled: busy || roots.length === 0 }, t('batch.toggle')),
         ],
       )
 
       const needle = query.trim().toLowerCase()
-      const matchesQuery = (item) => {
+      const selfMatch = (item) => {
         if (!needle) return true
-        const haystack = [item.title, item.note || '', ...(item.subtasks || []).map((subtask) => subtask.title)].join('\n').toLowerCase()
-        return haystack.includes(needle)
+        return [item.title, item.note || ''].join('\n').toLowerCase().includes(needle)
       }
-      const visible = items.filter((item) => filter.includes(item.status) && matchesQuery(item))
+      const subtreeMatch = (item) => selfMatch(item) || visibleKids(item).some(subtreeMatch)
+      const visible = scopedRoots.filter((item) => filter.includes(item.status) && subtreeMatch(item))
       const dropTarget = filter.length === 1 ? filter[0] : null
       const shown = visible.slice(0, limit)
       const hasMore = visible.length > shown.length
@@ -891,16 +1027,14 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
             t,
             mode: selected.kind,
             item: editingItem,
-            history,
+            parent: editingItem && editingItem.parentId !== null
+              ? items.find((entry) => entry.id === editingItem.parentId) || null
+              : null,
+            children: editingItem ? (childrenByParent.get(editingItem.id) || []) : [],
             statuses: statusList,
             busy,
             onSave: saveEditor,
-            onDelete: deleteItem,
-            onClose: () => setSelected(null),
-            onCancelEdit: () => setSelected(null),
-            onSubtaskAdd: addSubtask,
-            onSubtaskToggle: toggleSubtask,
-            onSubtaskDelete: deleteSubtask,
+            onChildAdd: addChild,
           }),
         ),
       ) : null
@@ -917,15 +1051,15 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
           h('div', { className: 'dsh-kanban-page' },
             error ? h('div', { className: 'dsh-kanban-error', role: 'alert' }, error) : null,
             loading && !board ? h('div', { className: 'dsh-kanban-empty' }, t('loading')) : null,
-            board && items.length === 0 ? h('div', { className: 'dsh-kanban-empty' }, t('header.empty')) : null,
+            board && roots.length === 0 ? h('div', { className: 'dsh-kanban-empty' }, t('header.empty')) : null,
             board ? renderFilters() : null,
             board ? h('div', {
               className: 'dsh-kanban-list',
               ...(dropTarget ? dropProps(dropTarget) : {}),
             },
               visible.length === 0
-                ? h('div', { className: 'dsh-kanban-empty' }, needle || filter.length < STATUSES.length ? t('filter.empty') : t('column.empty'))
-                : shown.map(renderCard),
+                ? h('div', { className: 'dsh-kanban-empty' }, needle || filter.length < STATUSES.length || (!showSuspended && suspendedCount > 0) ? t('filter.empty') : t('column.empty'))
+                : shown.map(renderNode),
               hasMore
                 ? h('div', { className: 'dsh-kanban-more' }, t('list.more').replace('{shown}', String(shown.length)).replace('{total}', String(visible.length)))
                 : null,

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Project board",
-    "description": "A per-workspace kanban board in local SQLite: each session gets a Project board tab to create, edit, batch-change status and delete items, with configurable status names, order and colors; agents read and write it through the kanban tool, and new sessions receive a progress summary."
+    "description": "A per-workspace kanban board in local SQLite: each session gets a Project board tab with five statuses (needs decision, to plan, in progress, to review, done), disposition flags (on hold, shelved, won't do) and a parent/subtask tree; create, edit, batch-change status and delete items, with configurable status names, order and colors; agents read and write it through the kanban tool, and new sessions receive a progress summary."
   }
 }
