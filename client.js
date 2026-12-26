@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-kanban',
+  id: 'dsh-kanban',
   factory(require) {
     const React = require('react')
     const ReactDOM = require('react-dom')
