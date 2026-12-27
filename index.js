@@ -823,11 +823,16 @@ function workspaceTitle(ctx, dir) {
   try {
     const registry = ctx.get('workspaceRegistry')
     const list = typeof registry?.list === 'function' ? registry.list() : []
+    const environments = registry?.environments
     for (const workspace of list) {
-      if (workspace && typeof workspace.path === 'string' && normalizeDir(workspace.path) === norm
-        && typeof workspace.title === 'string' && workspace.title.trim() !== '') {
-        return workspace.title.trim()
-      }
+      if (!workspace || typeof workspace.title !== 'string' || workspace.title.trim() === '') continue
+      // DSH 0.4 removed Workspace.path; the main directory now lives in the
+      // workspace's default environment.
+      let main
+      try {
+        main = environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+      } catch { continue }
+      if (typeof main === 'string' && normalizeDir(main) === norm) return workspace.title.trim()
     }
   } catch {}
   return path.basename(displayDir(dir)) || displayDir(dir)

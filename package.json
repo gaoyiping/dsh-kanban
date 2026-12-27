@@ -1,9 +1,12 @@
 {
   "name": "dsh-kanban",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Per-workspace kanban board in local SQLite: a Project board tab in each session, agent read/write through the kanban tool, and a progress summary in new sessions.",
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

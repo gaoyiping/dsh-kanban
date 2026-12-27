@@ -2,6 +2,8 @@
 
 按工作区保存在本地 SQLite 的看板：每个会话多出「项目看板」标签页，agent 通过 `kanban` 工具读写，新会话自动带上进度摘要。
 
+需要 DeepSeek Harness 0.4.x（`engines.dsh: ^0.4.0-rc.1`）。工作区标题取自工作区默认环境的主目录（0.4 起 `Workspace.path` 已移除）。
+
 ## 看板标签页
 
 - 五个状态列：`decide` 待拍板（橙）、`todo` 待立项（灰）、`doing` 进行中（蓝）、`review` 待验收（紫）、`done` 已完成（绿）。
