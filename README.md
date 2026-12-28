@@ -1,8 +1,8 @@
 # 项目看板（dsh-kanban）
 
-按工作区保存在本地 SQLite 的看板：每个会话多出「项目看板」标签页，agent 通过 `kanban` 工具读写，新会话自动带上进度摘要。
+按工作区保存在本地 SQLite 的看板：每个会话多出「项目看板」标签页，agent 通过 `kanban` 工具读写，新会话自动带上进度摘要。条目可标记为「全局共享」：共享后在所有工作区可见（同一条数据，不是副本），在任意工作区编辑/删除都处处生效，子任务跟随父任务继承共享。
 
-需要 DeepSeek Harness 0.4.x（`engines.dsh: ^0.4.0-rc.1`）。工作区标题取自工作区默认环境的主目录（0.4 起 `Workspace.path` 已移除）。
+需要 DeepSeek Harness 0.3.x 或 0.4.x（`engines.dsh: ^0.3.0-rc.2 || ^0.4.0-rc.1`）。工作区标题：0.3 读 `Workspace.path`，0.4 起读工作区默认环境的主目录（`Workspace.path` 已移除），都取不到时用目录名兜底。
 
 ## 看板标签页
 
@@ -19,11 +19,12 @@
 ## 数据
 
 - 一个 SQLite 文件：默认 `DSH_HOME/kanban/kanban.db`，可在 `cordis.patch.yml` 用 `config.dbPath` 改。
-- 表：`domains`（工作区）、`items`（条目；`parent_id` 自引用成任务树，`flag` 处置标记）、`decisions`（决策历史）、`settings`（状态名称/顺序/颜色）。旧 `subtasks` 表已废弃，子任务即 `parent_id` 指向父条目的 item。
+- 表：`domains`（工作区）、`items`（条目；`parent_id` 自引用成任务树，`flag` 处置标记，`shared` 全局共享标记）、`decisions`（决策历史）、`settings`（状态名称/顺序/颜色）。旧 `subtasks` 表已废弃，子任务即 `parent_id` 指向父条目的 item。
+- 全局共享：`items.shared = 1` 的条目在任意工作区可见。可见性按「本域条目 + 所有共享条目 + 共享条目的全部后代」计算，共享向下继承，子任务不单独控制可见性；编辑/删除共享条目按全局 id 操作，处处生效（同一条数据）。若共享条目的父条目在当前工作区不可见，它会被提升为顶层显示。
 - 不记录变更历史：旧库可能留有 `item_events` 表，已不再读写，保留不动（新建库不再创建该表）。
 - 状态键固定为 `decide` / `todo` / `doing` / `review` / `done`，默认显示名 待拍板 / 待立项 / 进行中 / 待验收 / 已完成。
-- 按会话所属工作区路径分域，互不交叉；停用插件后数据保留。
-- 旧库自动迁移（`PRAGMA user_version` = 2，幂等）：迁移前用 `VACUUM INTO` 在同目录留一份 `kanban.db.pre-v2.bak`（已存在则跳过）；旧 `backlog` 条目全部迁为 `todo`；删除 `priority` 列；旧 `subtasks` 迁成子 item（`done=1` → `done`，否则 `todo`，挂在原 `item_id` 下）；`settings.statuses` 中 `decide`/`doing`/`done` 的自定义名称、颜色和相对顺序保留，`todo`/`review` 用默认值。
+- 条目按会话所属工作区路径分域，但 `shared` 条目跨域可见；停用插件后数据保留。
+- 旧库自动迁移（`PRAGMA user_version` = 3，幂等）：迁移前用 `VACUUM INTO` 在同目录留一份 `kanban.db.pre-v3.bak`（已存在则跳过）；缺 `shared` 列时重建 `items` 表并补 `shared`（旧行填 0）；旧 `backlog` 条目全部迁为 `todo`；删除 `priority` 列；旧 `subtasks` 迁成子 item（`done=1` → `done`，否则 `todo`，挂在原 `item_id` 下）；`settings.statuses` 中 `decide`/`doing`/`done` 的自定义名称、颜色和相对顺序保留，`todo`/`review` 用默认值。
 
 ## Agent 工具 `kanban`
 
@@ -31,8 +32,8 @@
 |---|---|---|
 | `list` | 列出根任务（可按 `filter` 过滤状态；默认不显示暂缓/搁置，`include_suspended: true` 显示） | — |
 | `get` | 看单条详情、嵌套子任务树、决策历史 | `id` |
-| `add` | 新增条目（`status` 默认 `decide`；`parent_id` 建子任务；`flag` 可选） | `title` |
-| `update` | 改标题 / 整段替换备注 | `id` |
+| `add` | 新增条目（`status` 默认 `decide`；`parent_id` 建子任务；`flag` 可选；`shared: true` 全局共享） | `title` |
+| `update` | 改标题 / 整段替换备注 / 开关 `shared` 全局共享 | `id` |
 | `move` | 改状态（5 状态）；父任务移到 `done` 时未完成子任务自动完成 | `id`、`status` |
 | `flag` | 设/清处置标记（`pause`/`shelve`/`reject`，空串清除）；`reject` 同时收口为 `done` | `id`、`flag` |
 | `note` | 追加一行进度 | `id`、`text` |
@@ -42,6 +43,8 @@
 | `move_many` | 批量改状态（最多 2000 条） | `ids`、`status` |
 | `delete_many` | 批量删除（最多 2000 条） | `ids` |
 | `subtask_add` / `subtask_toggle` / `subtask_rename` / `subtask_delete` | 兼容别名：在父条目下建子 item（默认 `todo`）/ 子 item 在 `done` 与 `todo` 间切换 / 改子 item 标题 / 删除子 item | 见工具描述 |
+
+`add` / `update` 可传 `shared: true|false` 控制全局共享（默认 false）；共享继承给子任务。`list` 与 `get` 中共享条目前会标 `[共享]`。
 
 ## 限制
 

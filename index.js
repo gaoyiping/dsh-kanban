@@ -19,7 +19,7 @@ const STATUS_DEFAULTS = [
 const FLAGS = ['pause', 'shelve', 'reject']
 const FLAG_LABELS = { pause: '暂缓', shelve: '搁置', reject: '不做' }
 const SUSPENDED_FLAGS = ['pause', 'shelve']
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
 const MAX_NOTE_SUMMARY = 240
 const MAX_DECIDE_LINES = 12
 
@@ -31,6 +31,7 @@ function itemsTableSql(tableName) {
   title TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('decide','todo','doing','review','done')),
   flag TEXT CHECK (flag IS NULL OR flag IN ('pause','shelve','reject')),
+  shared INTEGER NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
   position REAL NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
@@ -120,10 +121,10 @@ function backupBeforeMigration(db, dbPath) {
 function rebuildItemsTable(db) {
   db.exec('DROP TABLE IF EXISTS items_new')
   db.exec(itemsTableSql('items_new'))
-  db.exec(`INSERT INTO items_new (id, domain_key, parent_id, title, status, flag, note, position, created_at, updated_at, closed_at)
+  db.exec(`INSERT INTO items_new (id, domain_key, parent_id, title, status, flag, note, position, created_at, updated_at, closed_at, shared)
     SELECT id, domain_key, NULL, title,
       CASE WHEN status = 'backlog' THEN 'todo' WHEN status IN ('decide','todo','doing','review','done') THEN status ELSE 'todo' END,
-      NULL, note, position, created_at, updated_at, closed_at
+      NULL, note, position, created_at, updated_at, closed_at, 0
     FROM items`)
   db.exec('DROP TABLE items')
   db.exec('ALTER TABLE items_new RENAME TO items')
@@ -193,8 +194,9 @@ function migrate(db, dbPath) {
   const itemsSql = String(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'").get()?.sql ?? '')
   const needsRebuild = !columns.includes('parent_id') || !columns.includes('flag') || columns.includes('priority')
     || itemsSql.includes("'backlog'") || !itemsSql.includes("'review'")
+  const needsShared = !columns.includes('shared')
   const hasSubtasks = tableExists(db, 'subtasks')
-  if (!needsRebuild && !hasSubtasks && version >= SCHEMA_VERSION) {
+  if (!needsRebuild && !needsShared && !hasSubtasks && version >= SCHEMA_VERSION) {
     db.exec(SCHEMA)
     return
   }
@@ -206,6 +208,11 @@ function migrate(db, dbPath) {
       if (hasSubtasks) {
         migrateSubtasks(db)
         db.exec('DROP TABLE subtasks')
+      }
+      // v2 库已有 parent_id/flag、仅缺 shared：用 ALTER 补列，保留任务树与处置标记，
+      // 不走 rebuildItemsTable（那是为缺这两列的 v1 写的，会把它们置 NULL）。
+      if (!tableColumns(db, 'items').includes('shared')) {
+        db.exec('ALTER TABLE items ADD COLUMN shared INTEGER NOT NULL DEFAULT 0')
       }
       migrateStatusesSetting(db)
       db.exec(SCHEMA)
@@ -336,6 +343,7 @@ function toItem(row) {
     title: row.title,
     status: row.status,
     flag: row.flag ?? null,
+    shared: Boolean(row.shared),
     note: row.note,
     position: Number(row.position),
     createdAt: Number(row.created_at),
@@ -360,10 +368,17 @@ function touchDomain(db, domainKey, workspacePath, title) {
   }
 }
 
-const ITEM_COLUMNS = 'id, parent_id, title, status, flag, note, position, created_at, updated_at, closed_at'
+const ITEM_COLUMNS = 'id, parent_id, title, status, flag, shared, note, position, created_at, updated_at, closed_at'
 
 function itemRows(db, domainKey) {
-  return db.prepare(`SELECT ${ITEM_COLUMNS} FROM items WHERE domain_key = ?`).all(domainKey).map(toItem)
+  return db.prepare(`WITH RECURSIVE shared_tree(id) AS (
+      SELECT id FROM items WHERE shared = 1
+      UNION
+      SELECT i.id FROM items i JOIN shared_tree s ON i.parent_id = s.id
+    )
+    SELECT ${ITEM_COLUMNS} FROM items WHERE domain_key = ? OR id IN (SELECT id FROM shared_tree)`)
+    .all(domainKey)
+    .map(toItem)
 }
 
 function groupChildren(rows) {
@@ -406,7 +421,7 @@ function listItems(db, domainKey) {
   const statuses = readStatuses(db)
   const rows = itemRows(db, domainKey)
   const stats = childStats(rows)
-  const decisions = listDecisionsByDomain(db, domainKey)
+  const decisions = listDecisionsByItems(db, rows.map((row) => row.id))
   return sortByStatus(rows, statuses).map((item) => {
     const ds = decisions.get(item.id) ?? []
     return { ...withProgress(item, stats), decisions: ds, decisionCount: ds.length }
@@ -419,7 +434,7 @@ function getItem(db, domainKey, id) {
   const root = rows.find((row) => row.id === id)
   if (!root) return null
   const childrenMap = groupChildren(rows)
-  const decisions = listDecisionsByDomain(db, domainKey)
+  const decisions = listDecisionsByItems(db, rows.map((row) => row.id))
   const build = (row, ancestors) => {
     const kids = sortByStatus(childrenMap.get(row.id) ?? [], statuses).filter((kid) => !ancestors.has(kid.id))
     const children = kids.map((kid) => build(kid, new Set([...ancestors, row.id])))
@@ -448,8 +463,10 @@ function toDecision(row) {
   }
 }
 
-function listDecisionsByDomain(db, domainKey) {
-  const rows = db.prepare('SELECT id, item_id, question, answer, decision, session_id, created_at FROM decisions WHERE domain_key = ? ORDER BY created_at, id').all(domainKey)
+function listDecisionsByItems(db, itemIds) {
+  if (itemIds.length === 0) return new Map()
+  const placeholders = itemIds.map(() => '?').join(',')
+  const rows = db.prepare(`SELECT id, item_id, question, answer, decision, session_id, created_at FROM decisions WHERE item_id IN (${placeholders}) ORDER BY created_at, id`).all(...itemIds)
   const map = new Map()
   for (const row of rows) {
     const decision = toDecision(row)
@@ -471,22 +488,23 @@ function addDecision(db, domainKey, id, input, sessionId) {
   return withTransaction(db, () => {
     db.prepare('INSERT INTO decisions (item_id, domain_key, question, answer, decision, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, domainKey, question, answer, decision, sessionId ?? null, at)
-    touchItem(db, domainKey, id, at)
-    touchAncestors(db, domainKey, existing.parentId, at)
+    touchItem(db, id, at)
+    touchAncestors(db, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
 
 function deleteDecision(db, domainKey, decisionId) {
-  const row = db.prepare('SELECT item_id FROM decisions WHERE domain_key = ? AND id = ?').get(domainKey, decisionId)
+  const row = db.prepare('SELECT item_id FROM decisions WHERE id = ?').get(decisionId)
   if (!row) throw new KanbanError('kanban/not-found', `决策 #${decisionId} 不存在`)
   const itemId = Number(row.item_id)
+  const owner = getItem(db, domainKey, itemId)
+  if (!owner) throw new KanbanError('kanban/not-found', `决策 #${decisionId} 不存在`)
   const at = Date.now()
   return withTransaction(db, () => {
-    const owner = db.prepare('SELECT parent_id FROM items WHERE domain_key = ? AND id = ?').get(domainKey, itemId)
-    db.prepare('DELETE FROM decisions WHERE domain_key = ? AND id = ?').run(domainKey, decisionId)
-    touchItem(db, domainKey, itemId, at)
-    touchAncestors(db, domainKey, owner?.parent_id ?? null, at)
+    db.prepare('DELETE FROM decisions WHERE id = ?').run(decisionId)
+    touchItem(db, itemId, at)
+    touchAncestors(db, owner.parentId, at)
     return getItem(db, domainKey, itemId)
   })
 }
@@ -498,17 +516,22 @@ function countByStatus(items) {
   return counts
 }
 
-function nextPosition(db, domainKey, status, parentId) {
+function nextPosition(db, status, parentId) {
   const row = parentId === null || parentId === undefined
-    ? db.prepare('SELECT COALESCE(MAX(position), 0) AS max FROM items WHERE domain_key = ? AND status = ? AND parent_id IS NULL').get(domainKey, status)
-    : db.prepare('SELECT COALESCE(MAX(position), 0) AS max FROM items WHERE domain_key = ? AND status = ? AND parent_id = ?').get(domainKey, status, parentId)
+    ? db.prepare('SELECT COALESCE(MAX(position), 0) AS max FROM items WHERE status = ? AND parent_id IS NULL').get(status)
+    : db.prepare('SELECT COALESCE(MAX(position), 0) AS max FROM items WHERE status = ? AND parent_id = ?').get(status, parentId)
   return Number(row?.max ?? 0) + 1
+}
+
+function rootItems(items) {
+  const ids = new Set(items.map((item) => item.id))
+  return items.filter((item) => item.parentId === null || !ids.has(item.parentId))
 }
 
 function buildSnapshot(db, domainKey, workspacePath, fallbackTitle) {
   const domain = readDomain(db, domainKey)
   const items = listItems(db, domainKey)
-  const roots = items.filter((item) => item.parentId === null)
+  const roots = rootItems(items)
   const active = roots.filter((item) => !isSuspendedFlag(item.flag))
   let updatedAt = domain ? Number(domain.updated_at) : 0
   for (const item of items) updatedAt = Math.max(updatedAt, item.updatedAt)
@@ -527,6 +550,7 @@ function addItem(db, domainKey, input) {
   let status = normalizeStatus(input.status, 'decide')
   const note = cleanNote(input.note)
   const flag = normalizeFlag(input.flag, null)
+  const shared = input.shared ? 1 : 0
   if (flag === 'reject') status = 'done'
   const parentId = input.parent_id === undefined || input.parent_id === null || input.parent_id === ''
     ? null
@@ -534,14 +558,14 @@ function addItem(db, domainKey, input) {
   const at = Date.now()
   return withTransaction(db, () => {
     if (parentId !== null) {
-      const parent = db.prepare('SELECT id FROM items WHERE domain_key = ? AND id = ?').get(domainKey, parentId)
+      const parent = getItem(db, domainKey, parentId)
       if (!parent) throw new KanbanError('kanban/not-found', `父条目 #${parentId} 不存在`)
     }
-    const position = nextPosition(db, domainKey, status, parentId)
-    const result = db.prepare('INSERT INTO items (domain_key, parent_id, title, status, flag, note, position, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(domainKey, parentId, title, status, flag, note, position, at, at, status === 'done' ? at : null)
+    const position = nextPosition(db, status, parentId)
+    const result = db.prepare('INSERT INTO items (domain_key, parent_id, title, status, flag, note, position, shared, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(domainKey, parentId, title, status, flag, note, position, shared, at, at, status === 'done' ? at : null)
     const id = Number(result.lastInsertRowid)
-    touchAncestors(db, domainKey, parentId, at)
+    touchAncestors(db, parentId, at)
     return getItem(db, domainKey, id)
   })
 }
@@ -551,15 +575,19 @@ function updateItem(db, domainKey, id, input) {
   if (!existing) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
   const nextTitle = input.title === undefined ? existing.title : cleanTitle(input.title)
   const nextNote = input.note === undefined ? existing.note : cleanNote(input.note)
+  const nextShared = input.shared === undefined ? existing.shared : Boolean(input.shared)
   const changedTitle = nextTitle !== existing.title
   const changedNote = nextNote !== existing.note
-  if (!changedTitle && !changedNote) return existing
+  const changedShared = nextShared !== existing.shared
+  if (!changedTitle && !changedNote && !changedShared) return existing
   const at = Date.now()
   return withTransaction(db, () => {
-    db.prepare('UPDATE items SET title = ?, note = ?, updated_at = ? WHERE domain_key = ? AND id = ?')
-      .run(nextTitle, nextNote, at, domainKey, id)
-    touchAncestors(db, domainKey, existing.parentId, at)
-    return getItem(db, domainKey, id)
+    db.prepare('UPDATE items SET title = ?, note = ?, shared = ?, updated_at = ? WHERE id = ?')
+      .run(nextTitle, nextNote, nextShared ? 1 : 0, at, id)
+    touchAncestors(db, existing.parentId, at)
+    // 取消共享后，仅因共享可见的跨域条目在本域不再可见，getItem 会返回 null；
+    // 回退为更新后的 existing，保证调用方拿到非空条目（数据已处处生效）。
+    return getItem(db, domainKey, id) || { ...existing, title: nextTitle, note: nextNote, shared: nextShared, updatedAt: at }
   })
 }
 
@@ -573,15 +601,15 @@ function moveItem(db, domainKey, id, statusValue) {
   const at = Date.now()
   return withTransaction(db, () => {
     if (existing.status !== status) {
-      const position = nextPosition(db, domainKey, status, existing.parentId)
-      db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE domain_key = ? AND id = ?')
-        .run(status, position, at, status === 'done' ? at : null, domainKey, id)
-      if (status === 'done') completeDescendants(db, domainKey, id, at)
+      const position = nextPosition(db, status, existing.parentId)
+      db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE id = ?')
+        .run(status, position, at, status === 'done' ? at : null, id)
+      if (status === 'done') completeDescendants(db, id, at)
     }
     if (clearReject) {
-      db.prepare('UPDATE items SET flag = NULL, updated_at = ? WHERE domain_key = ? AND id = ?').run(at, domainKey, id)
+      db.prepare('UPDATE items SET flag = NULL, updated_at = ? WHERE id = ?').run(at, id)
     }
-    touchAncestors(db, domainKey, existing.parentId, at)
+    touchAncestors(db, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
@@ -594,9 +622,9 @@ function appendNote(db, domainKey, id, textValue) {
   const at = Date.now()
   const nextNote = existing.note ? `${existing.note}\n${text}` : text
   return withTransaction(db, () => {
-    db.prepare('UPDATE items SET note = ?, updated_at = ? WHERE domain_key = ? AND id = ?')
-      .run(nextNote, at, domainKey, id)
-    touchAncestors(db, domainKey, existing.parentId, at)
+    db.prepare('UPDATE items SET note = ?, updated_at = ? WHERE id = ?')
+      .run(nextNote, at, id)
+    touchAncestors(db, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
@@ -606,8 +634,8 @@ function deleteItem(db, domainKey, id) {
   if (!existing) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
   const at = Date.now()
   withTransaction(db, () => {
-    touchAncestors(db, domainKey, existing.parentId, at)
-    db.prepare('DELETE FROM items WHERE domain_key = ? AND id = ?').run(domainKey, id)
+    touchAncestors(db, existing.parentId, at)
+    db.prepare('DELETE FROM items WHERE id = ?').run(id)
   })
   return existing
 }
@@ -623,15 +651,15 @@ function setFlag(db, domainKey, id, flagValue) {
   const at = Date.now()
   return withTransaction(db, () => {
     if (changedFlag) {
-      db.prepare('UPDATE items SET flag = ?, updated_at = ? WHERE domain_key = ? AND id = ?').run(flag, at, domainKey, id)
+      db.prepare('UPDATE items SET flag = ?, updated_at = ? WHERE id = ?').run(flag, at, id)
     }
     if (changedStatus) {
-      const position = nextPosition(db, domainKey, nextStatus, existing.parentId)
-      db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE domain_key = ? AND id = ?')
-        .run(nextStatus, position, at, nextStatus === 'done' ? at : null, domainKey, id)
-      if (nextStatus === 'done') completeDescendants(db, domainKey, id, at)
+      const position = nextPosition(db, nextStatus, existing.parentId)
+      db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE id = ?')
+        .run(nextStatus, position, at, nextStatus === 'done' ? at : null, id)
+      if (nextStatus === 'done') completeDescendants(db, id, at)
     }
-    touchAncestors(db, domainKey, existing.parentId, at)
+    touchAncestors(db, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
@@ -678,41 +706,43 @@ function deleteItems(db, domainKey, idsValue) {
   return { count: ids.length, deleted }
 }
 
-function touchItem(db, domainKey, itemId, at) {
-  db.prepare('UPDATE items SET updated_at = ? WHERE domain_key = ? AND id = ?').run(at, domainKey, itemId)
+function touchItem(db, itemId, at) {
+  db.prepare('UPDATE items SET updated_at = ? WHERE id = ?').run(at, itemId)
 }
 
-function touchAncestors(db, domainKey, parentId, at) {
+function touchAncestors(db, parentId, at) {
   let current = parentId === undefined ? null : parentId
   const seen = new Set()
   while (current !== null && !seen.has(current)) {
     seen.add(current)
-    const row = db.prepare('SELECT parent_id FROM items WHERE domain_key = ? AND id = ?').get(domainKey, current)
+    const row = db.prepare('SELECT parent_id FROM items WHERE id = ?').get(current)
     if (!row) break
-    touchItem(db, domainKey, current, at)
+    touchItem(db, current, at)
     current = row.parent_id === null || row.parent_id === undefined ? null : Number(row.parent_id)
   }
 }
 
-function completeDescendants(db, domainKey, parentId, at) {
+function completeDescendants(db, parentId, at) {
   const rows = db.prepare(`WITH RECURSIVE tree(id, parent_id, status) AS (
-      SELECT id, parent_id, status FROM items WHERE domain_key = ? AND parent_id = ?
-      UNION ALL
-      SELECT i.id, i.parent_id, i.status FROM items i JOIN tree t ON i.parent_id = t.id WHERE i.domain_key = ?
-    ) SELECT id, parent_id, status FROM tree ORDER BY id`).all(domainKey, parentId, domainKey)
+      SELECT id, parent_id, status FROM items WHERE parent_id = ?
+      UNION
+      SELECT i.id, i.parent_id, i.status FROM items i JOIN tree t ON i.parent_id = t.id
+    ) SELECT id, parent_id, status FROM tree ORDER BY id`).all(parentId)
   for (const row of rows) {
     if (row.status === 'done') continue
-    const position = nextPosition(db, domainKey, 'done', row.parent_id === null ? null : Number(row.parent_id))
-    db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE domain_key = ? AND id = ?')
-      .run('done', position, at, at, domainKey, Number(row.id))
+    const position = nextPosition(db, 'done', row.parent_id === null ? null : Number(row.parent_id))
+    db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE id = ?')
+      .run('done', position, at, at, Number(row.id))
   }
 }
 
 function requireChildRow(db, domainKey, childId) {
-  const row = db.prepare('SELECT id, parent_id, title, status FROM items WHERE domain_key = ? AND id = ?').get(domainKey, childId)
-  if (!row) throw new KanbanError('kanban/not-found', `子任务 #${childId} 不存在`)
-  if (row.parent_id === null || row.parent_id === undefined) throw new KanbanError('kanban/bad-request', `条目 #${childId} 不是子任务`)
-  return row
+  const item = getItem(db, domainKey, childId)
+  if (!item) throw new KanbanError('kanban/not-found', `子任务 #${childId} 不存在`)
+  if (item.parentId === null) throw new KanbanError('kanban/bad-request', `条目 #${childId} 不是子任务`)
+  // 父在本工作区不可见（如共享孤儿被提升为顶层）时，按顶层对待，拒绝 subtask 操作。
+  if (!getItem(db, domainKey, item.parentId)) throw new KanbanError('kanban/bad-request', `条目 #${childId} 不是子任务`)
+  return item
 }
 
 function addSubtask(db, domainKey, itemId, titleValue) {
@@ -724,7 +754,7 @@ function addSubtask(db, domainKey, itemId, titleValue) {
 
 function setSubtaskDone(db, domainKey, subtaskId, doneValue) {
   const row = requireChildRow(db, domainKey, subtaskId)
-  const parentId = Number(row.parent_id)
+  const parentId = row.parentId
   const done = doneValue === undefined || doneValue === null ? row.status !== 'done' : Boolean(doneValue)
   if ((row.status === 'done') !== done) moveItem(db, domainKey, subtaskId, done ? 'done' : 'todo')
   return getItem(db, domainKey, parentId)
@@ -732,7 +762,7 @@ function setSubtaskDone(db, domainKey, subtaskId, doneValue) {
 
 function renameSubtask(db, domainKey, subtaskId, titleValue) {
   const row = requireChildRow(db, domainKey, subtaskId)
-  const parentId = Number(row.parent_id)
+  const parentId = row.parentId
   const title = cleanTitle(titleValue)
   if (row.title !== title) updateItem(db, domainKey, subtaskId, { title })
   return getItem(db, domainKey, parentId)
@@ -740,7 +770,7 @@ function renameSubtask(db, domainKey, subtaskId, titleValue) {
 
 function deleteSubtask(db, domainKey, subtaskId) {
   const row = requireChildRow(db, domainKey, subtaskId)
-  const parentId = Number(row.parent_id)
+  const parentId = row.parentId
   deleteItem(db, domainKey, subtaskId)
   return getItem(db, domainKey, parentId)
 }
@@ -782,6 +812,10 @@ function workspaceTitle(ctx, dir) {
     const environments = registry?.environments
     for (const workspace of list) {
       if (!workspace || typeof workspace.title !== 'string' || workspace.title.trim() === '') continue
+      // DSH 0.3 stores the workspace directory on Workspace.path.
+      if (typeof workspace.path === 'string' && workspace.path.trim() !== '' && normalizeDir(workspace.path) === norm) {
+        return workspace.title.trim()
+      }
       // DSH 0.4 removed Workspace.path; the main directory now lives in the
       // workspace's default environment.
       let main
@@ -795,7 +829,7 @@ function workspaceTitle(ctx, dir) {
 }
 
 function formatBoardText(snapshot, filter, includeSuspended) {
-  const roots = snapshot.items.filter((item) => item.parentId === null)
+  const roots = rootItems(snapshot.items)
   const suspendedCount = roots.filter((item) => isSuspendedFlag(item.flag)).length
   const scoped = includeSuspended ? roots : roots.filter((item) => !isSuspendedFlag(item.flag))
   const items = filter ? scoped.filter((item) => item.status === filter) : scoped
@@ -812,7 +846,8 @@ function formatBoardText(snapshot, filter, includeSuspended) {
       const note = oneLine(item.note, 160)
       const subtasks = item.subtaskTotal > 0 ? `（子任务 ${item.subtaskDone}/${item.subtaskTotal}）` : ''
       const flag = item.flag ? `[${flagLabel(item.flag)}] ` : ''
-      lines.push(`- #${item.id} ${flag}${item.title}${subtasks}${note ? ` — ${note}` : ''}`)
+      const shared = item.shared ? '[共享] ' : ''
+      lines.push(`- #${item.id} ${shared}${flag}${item.title}${subtasks}${note ? ` — ${note}` : ''}`)
     }
   }
   if (items.length === 0) lines.push('（空）')
@@ -832,7 +867,7 @@ function appendChildLines(lines, children, depth, statuses) {
 }
 
 function formatItemDetail(item, statuses) {
-  const lines = [`#${item.id} [${statusLabel(statuses, item.status)}]${item.flag ? ` [${flagLabel(item.flag)}]` : ''} ${item.title}`]
+  const lines = [`#${item.id} [${statusLabel(statuses, item.status)}]${item.flag ? ` [${flagLabel(item.flag)}]` : ''}${item.shared ? ' [共享]' : ''} ${item.title}`]
   if (item.note) lines.push(`内容：${item.note}`)
   if (item.subtaskTotal > 0) {
     lines.push(`子任务（${item.subtaskDone}/${item.subtaskTotal}）：`)
@@ -852,7 +887,7 @@ function formatItemDetail(item, statuses) {
 
 function boardContextText(db, domainKey, title) {
   const items = listItems(db, domainKey)
-  const roots = items.filter((item) => item.parentId === null)
+  const roots = rootItems(items)
   if (roots.length === 0) return ''
   const active = roots.filter((item) => !isSuspendedFlag(item.flag))
   const counts = countByStatus(active)
@@ -898,7 +933,7 @@ function rpcError(code, message) {
 function buildTool(ctx, db) {
   return {
     name: 'kanban',
-    description: 'Read and update the current workspace\'s kanban board (local SQLite; columns keyed decide, todo, doing, review, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. Items form a task tree: top-level items have parent_id NULL, and subtasks are full items (same status, flag, note and decision fields) that hang under a parent via parent_id. "list" shows root items only and hides paused/shelved ones unless include_suspended is true; "get" returns one item with its nested subtask tree and decision history. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review. "flag" sets one disposition flag: pause (on hold), shelve (shelved) or reject (won\'t do; setting it closes the item as done); pass an empty string to clear it. pause/shelve items are hidden from the default view. Moving an item to done completes its open subtasks; deleting an item deletes its whole subtree. The board is scoped to the session\'s workspace directory.',
+    description: 'Read and update the current workspace\'s kanban board (local SQLite; columns keyed decide, todo, doing, review, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. Items form a task tree: top-level items have parent_id NULL, and subtasks are full items (same status, flag, note and decision fields) that hang under a parent via parent_id. "list" shows root items only and hides paused/shelved ones unless include_suspended is true; "get" returns one item with its nested subtask tree and decision history. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review. "flag" sets one disposition flag: pause (on hold), shelve (shelved) or reject (won\'t do; setting it closes the item as done); pass an empty string to clear it. pause/shelve items are hidden from the default view. Moving an item to done completes its open subtasks; deleting an item deletes its whole subtree. Items marked shared (shared: true on add/update) are visible in every workspace: sharing inherits to their subtasks, and edits or deletes apply to the same item everywhere. The board is scoped to the session\'s workspace directory.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -920,6 +955,7 @@ function buildTool(ctx, db) {
         include_suspended: { type: 'boolean', description: 'For list: also show root items flagged pause or shelve (hidden by default).' },
         subtask: { type: 'integer', description: 'Subtask item id. Required for subtask_toggle, subtask_rename, subtask_delete (legacy aliases that operate on a child item).' },
         done: { type: 'boolean', description: 'Target done flag for subtask_toggle; omit to toggle.' },
+        shared: { type: 'boolean', description: 'For add/update: mark the item globally shared so it is visible in every workspace (sharing inherits to its subtasks). Optional; default false.' },
       },
       required: ['action'],
     },

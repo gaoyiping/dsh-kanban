@@ -32,10 +32,14 @@ window.__ModuleLoader__.load({
       'field.title': '标题',
       'field.status': '状态',
       'field.flag': '处置标记',
+      'field.shared': '全局共享',
       'flag.none': '无',
       'flag.pause': '暂缓',
       'flag.shelve': '搁置',
       'flag.reject': '不做',
+      'shared.badge': '共享',
+      'shared.hint': '打开后这条在所有工作区可见，子任务跟着一起可见',
+      'shared.inherit': '子任务跟随父任务的共享设置，不单独开关',
       'field.parent': '父任务',
       'parent.root': '无（顶层任务）',
       'show.suspended': '显示已挂起',
@@ -89,9 +93,10 @@ window.__ModuleLoader__.load({
 .dsh-kanban-btn-active { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-text, var(--dsw-alias-brand-primary)); }
 .dsh-kanban-btn-info { color: var(--dsw-alias-label-on-color, #fff); background: var(--dsw-alias-button-info-fill, var(--dsw-alias-brand-primary)); border-color: transparent; font-weight: 600; }
 .dsh-kanban-btn-info:hover:not(:disabled) { background: var(--dsw-alias-button-info-hover, var(--dsw-alias-brand-primary)); border-color: transparent; }
-.dsh-kanban-btn:focus-visible, .dsh-kanban-card:focus-visible, .dsh-kanban-input:focus-visible, .dsh-kanban-textarea:focus-visible, .dsh-kanban-select:focus-visible, .dsh-kanban-search:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 60%, transparent); outline-offset: 1px; }
+.dsh-kanban-btn:focus-visible, .dsh-kanban-card:focus-visible, .dsh-kanban-input:focus-visible, .dsh-kanban-textarea:focus-visible, .dsh-kanban-select:focus-visible, .dsh-kanban-search:focus-visible, .dsh-kanban-switch:focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 60%, transparent); outline-offset: 1px; }
 .dsh-kanban-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dsh-kanban-status-color, var(--dsw-alias-label-tertiary)); }
 .dsh-kanban-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 999px; border: 0.5px solid color-mix(in srgb, var(--dsh-kanban-status-color, var(--dsw-alias-label-secondary)) 30%, transparent); background: color-mix(in srgb, var(--dsh-kanban-status-color, var(--dsw-alias-label-secondary)) 12%, transparent); color: var(--dsh-kanban-status-color, var(--dsw-alias-label-secondary)); white-space: nowrap; flex: none; }
+.dsh-kanban-shared { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 8px; border-radius: 999px; border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); color: var(--dsw-alias-state-business-primary); white-space: nowrap; flex: none; }
 .dsh-kanban-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l1); border-radius: 12px; }
 .dsh-kanban-filter-wrap { position: relative; display: inline-flex; }
 .dsh-kanban-filter-btn { display: inline-flex; align-items: center; gap: 6px; }
@@ -144,6 +149,12 @@ window.__ModuleLoader__.load({
 .dsh-kanban-field { display: flex; flex-direction: column; gap: 5px; }
 .dsh-kanban-field > .dsh-kanban-section-title { margin-left: 6px; }
 .dsh-kanban-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dsh-kanban-switch-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dsh-kanban-switch { position: relative; display: inline-flex; align-items: center; box-sizing: border-box; width: 34px; height: 24px; padding: 0; flex: none; border-radius: 999px; border: 0.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+.dsh-kanban-switch:disabled { opacity: 0.5; cursor: default; }
+.dsh-kanban-switch::after { content: ''; position: absolute; top: 50%; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); transform: translateY(-50%); transition: transform 0.15s, background 0.15s; }
+.dsh-kanban-switch[aria-checked="true"] { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 50%, transparent); }
+.dsh-kanban-switch[aria-checked="true"]::after { transform: translate(12px, -50%); background: var(--dsw-alias-state-business-primary); }
 .dsh-kanban-input, .dsh-kanban-textarea, .dsh-kanban-select { box-sizing: border-box; width: 100%; font: inherit; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 6px 8px; transition: border-color 0.15s; }
 .dsh-kanban-input:focus, .dsh-kanban-textarea:focus, .dsh-kanban-select:focus { border-color: var(--dsw-alias-brand-primary); outline: none; }
 .dsh-kanban-select { width: 100%; min-width: 0; }
@@ -194,6 +205,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
       const [title, setTitle] = React.useState(item ? item.title : '')
       const [status, setStatus] = React.useState(item ? item.status : 'decide')
       const [flag, setFlag] = React.useState(item ? (item.flag || '') : '')
+      const [shared, setShared] = React.useState(item ? Boolean(item.shared) : false)
       const [note, setNote] = React.useState(item ? item.note : '')
       const [newChild, setNewChild] = React.useState('')
       const [localError, setLocalError] = React.useState(null)
@@ -203,10 +215,11 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         if (!item) return
         setStatus(item.status)
         setFlag(item.flag || '')
-      }, [item ? item.status : null, item ? item.flag : null])
+        setShared(Boolean(item.shared))
+      }, [item ? item.status : null, item ? item.flag : null, item ? item.shared : null])
 
       const commit = async (patch) => {
-        const draft = { mode, item, title, status, note, flag, ...patch }
+        const draft = { mode, item, title, status, note, flag, shared, ...patch }
         if (!draft.title.trim()) {
           if (mode !== 'new') setLocalError(t('error.titleRequired'))
           return false
@@ -294,6 +307,33 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
                 onChange: (event) => setNote(event.target.value),
                 onBlur: () => commit(),
               }),
+            ),
+            h('div', { className: 'dsh-kanban-field dsh-kanban-field-wide' },
+              h('span', { className: 'dsh-kanban-section-title' }, t('field.shared')),
+              (!item || item.parentId === null)
+                ? h('div', { className: 'dsh-kanban-switch-row' },
+                    h('button', {
+                      type: 'button',
+                      role: 'switch',
+                      className: 'dsh-kanban-switch',
+                      'aria-checked': shared,
+                      'aria-label': t('field.shared'),
+                      'aria-describedby': 'dsh-kanban-shared-hint',
+                      disabled: busy,
+                      // 阻止 mousedown 默认行为，避免点开关时标题先失焦触发保存（新建会提前以 shared=false 创建）。
+                      onMouseDown: (event) => event.preventDefault(),
+                      onClick: async () => {
+                        const next = !shared
+                        setShared(next)
+                        // 新建：只记状态，待标题失焦/回车创建时带上 shared；编辑：立即保存，失败回滚。
+                        if (mode === 'new') return
+                        const saved = await commit({ shared: next })
+                        if (saved === false) setShared(!next)
+                      },
+                    }),
+                    h('span', { className: 'dsh-kanban-sub', id: 'dsh-kanban-shared-hint' }, t('shared.hint')),
+                  )
+                : h('div', { className: 'dsh-kanban-sub' }, t('shared.inherit')),
             ),
           ),
           item ? h('div', { className: 'dsh-kanban-section' },
@@ -485,7 +525,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         const title = draft.title.trim()
         if (!title) return false
         if (draft.mode === 'new') {
-          const value = await run('add', { title, status: draft.status, note: draft.note, flag: draft.flag || '' })
+          const value = await run('add', { title, status: draft.status, note: draft.note, flag: draft.flag || '', shared: Boolean(draft.shared) })
           if (value && value.item) {
             setSelected({ kind: 'edit', id: value.item.id })
             return true
@@ -502,6 +542,9 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         }
         if (saved && (draft.flag || '') !== (item.flag || '')) {
           saved = Boolean(await run('flag', { id: item.id, flag: draft.flag || '' }))
+        }
+        if (saved && Boolean(draft.shared) !== Boolean(item.shared)) {
+          saved = Boolean(await run('update', { id: item.id, shared: Boolean(draft.shared) }))
         }
         return saved
       }
@@ -544,7 +587,8 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         const found = statusList.find((entry) => entry.key === key)
         return found && found.color ? found.color : ''
       }
-      const roots = items.filter((item) => item.parentId === null)
+      const ids = new Set(items.map((item) => item.id))
+      const roots = items.filter((item) => item.parentId === null || !ids.has(item.parentId))
       const childrenByParent = new Map()
       for (const item of items) {
         if (item.parentId === null) continue
@@ -576,7 +620,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         })
       }
 
-      const renderCard = (item) => {
+      const renderCard = (item, shared) => {
         const kids = visibleKids(item)
         const searchOpen = Boolean(needle) && !selfMatch(item)
         const isOpen = expanded.has(item.id) || searchOpen
@@ -613,6 +657,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
               statusLabel(item.status),
             ),
             h('span', { className: 'dsh-kanban-card-id' }, `#${item.id}`),
+            shared ? h('span', { className: 'dsh-kanban-shared' }, t('shared.badge')) : null,
             h('span', { className: 'dsh-kanban-card-title' }, item.title),
             item.flag ? h('span', { className: 'dsh-kanban-flag dsh-kanban-flag-' + item.flag }, t('flag.' + item.flag)) : null,
             kids.length > 0 && !searchOpen ? h('button', {
@@ -632,14 +677,15 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         )
       }
 
-      const renderNode = (item) => {
+      const renderNode = (item, inheritedShared) => {
+        const effShared = Boolean(item.shared) || Boolean(inheritedShared)
         const kids = visibleKids(item)
         const searchOpen = Boolean(needle) && !selfMatch(item)
         const childList = needle && !selfMatch(item) ? kids.filter(subtreeMatch) : kids
         return h('div', { key: item.id, className: 'dsh-kanban-node' },
-          renderCard(item),
+          renderCard(item, effShared),
           (expanded.has(item.id) || searchOpen) && childList.length > 0
-            ? h('div', { className: 'dsh-kanban-children' }, childList.map(renderNode))
+            ? h('div', { className: 'dsh-kanban-children' }, childList.map((child) => renderNode(child, effShared)))
             : null,
         )
       }
@@ -794,7 +840,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
             board ? h('div', { className: 'dsh-kanban-list' },
               visible.length === 0
                 ? h('div', { className: 'dsh-kanban-empty' }, needle || filter.length < STATUSES.length || (!showSuspended && suspendedCount > 0) ? t('filter.empty') : t('column.empty'))
-                : shown.map(renderNode),
+                : shown.map((item) => renderNode(item, false)),
               hasMore
                 ? h('div', { className: 'dsh-kanban-more' }, t('list.more').replace('{shown}', String(shown.length)).replace('{total}', String(visible.length)))
                 : null,
