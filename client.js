@@ -61,6 +61,19 @@ window.__ModuleLoader__.load({
       'batch.confirmDelete': '确定删除所选的 {n} 条吗？删除后不可恢复。',
       'batch.toggle': '批量操作',
       'batch.cancel': '退出批量',
+      'io.import': '导入',
+      'io.export': '导出',
+      'io.conflictTitle': '导入冲突',
+      'io.localItem': '本地条目',
+      'io.importItem': '导入条目',
+      'io.localTime': '本地修改',
+      'io.importTime': '导入修改',
+      'io.overwrite': '覆盖',
+      'io.ignore': '忽略',
+      'io.conflictHint': '按内部唯一标识（不是卡片 #编号）识别到同一分支，本地条目可能在其它工作区或已共享。覆盖会删除原条目及其子任务/决策并移到当前工作区，不可恢复；忽略则保持本地不变。',
+      'io.overwriteFailed': '覆盖失败',
+      'io.exportFailed': '导出失败',
+      'io.invalidFile': '文件格式无效',
       'placeholder.title': '一句话说明这条要做什么',
       'placeholder.note': '当前进度、卡点、下一步',
       'placeholder.subtask': '子任务标题，回车添加',
@@ -136,6 +149,11 @@ window.__ModuleLoader__.load({
 .dsh-kanban-empty { padding: 16px 8px; text-align: center; color: var(--dsw-alias-label-tertiary); }
 .dsh-kanban-overlay { position: fixed; inset: 0; z-index: 2147483000; background: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.45)); backdrop-filter: var(--dsw-mask-blur, none); display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
 .dsh-kanban-dialog { width: min(950px, 100%); max-height: min(92vh, 1025px); overflow: hidden; background: var(--dsw-alias-bg-layer-2); border: 0; border-radius: var(--dsw-radius-xl, 20px); padding: 0; box-sizing: border-box; box-shadow: var(--dsw-elevation-prominent, 0 16px 48px rgba(0, 0, 0, 0.4)); display: flex; flex-direction: column; color: var(--dsw-alias-label-primary); font: var(--dsw-font-xxs-12, 12px/1.5 system-ui, sans-serif); }
+.dsh-kanban-conflict { width: min(420px, 100%); }
+.dsh-kanban-conflict-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 16px; }
+.dsh-kanban-conflict-title { font-size: 14px; font-weight: 600; }
+.dsh-kanban-conflict-item { font-weight: 600; overflow-wrap: anywhere; }
+.dsh-kanban-conflict-actions { justify-content: flex-end; margin-top: 4px; }
 .dsh-kanban-editor { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .dsh-kanban-dialog-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
 .dsh-kanban-section { display: flex; flex-direction: column; gap: 8px; }
@@ -193,8 +211,15 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
       return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
     }
 
+    function formatDateTime(ts) {
+      if (!Number.isFinite(ts) || ts <= 0) return ''
+      const d = new Date(ts)
+      const pad = (n) => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
+
     function Editor(props) {
-      const { t, mode, item, parent, children, statuses, busy, onSave, onChildAdd } = props
+      const { t, mode, item, parent, children, statuses, busy, onSave, onChildAdd, onExport } = props
       const statusOptions = statuses && statuses.length > 0
         ? statuses
         : STATUSES.map((key) => ({ key, label: t('status.' + key), color: '' }))
@@ -379,6 +404,20 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
               )),
             ),
           ) : null,
+          item ? h('div', { className: 'dsh-kanban-row' },
+            h('span', { className: 'dsh-kanban-spacer' }),
+            h('button', {
+              type: 'button',
+              className: 'dsh-kanban-btn',
+              disabled: busy,
+              onMouseDown: (event) => event.preventDefault(),
+              onClick: async () => {
+                await commit()
+                const err = onExport ? await onExport(item) : null
+                if (err) setLocalError(err)
+              },
+            }, t('io.export')),
+          ) : null,
         ),
       )
     }
@@ -401,6 +440,11 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
       const moveMenuRef = React.useRef(null)
       const [filterOpen, setFilterOpen] = React.useState(false)
       const filterRef = React.useRef(null)
+      const [conflict, setConflict] = React.useState(null)
+      const [conflictError, setConflictError] = React.useState(null)
+      const importInputRef = React.useRef(null)
+      const ignoreBtnRef = React.useRef(null)
+      const sessionIdRef = React.useRef(sessionId)
       const mountedRef = React.useRef(true)
       const busyRef = React.useRef(false)
 
@@ -435,6 +479,7 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
 
       React.useEffect(() => {
         const controller = new AbortController()
+        sessionIdRef.current = sessionId
         setLoading(true)
         setSelected(null)
         setError(null)
@@ -447,6 +492,8 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         setBatchMode(false)
         setMoveMenuOpen(false)
         setFilterOpen(false)
+        setConflict(null)
+        setConflictError(null)
         load(controller.signal)
         return () => controller.abort()
       }, [load, sessionId])
@@ -494,6 +541,19 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
       }, [selected])
+
+      React.useEffect(() => {
+        if (!conflict) return undefined
+        const onKey = (event) => {
+          if (event.key === 'Escape') setConflict(null)
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [conflict])
+
+      React.useEffect(() => {
+        if (conflict && ignoreBtnRef.current) ignoreBtnRef.current.focus()
+      }, [conflict])
 
       React.useEffect(() => {
         setLimit(PAGE)
@@ -573,6 +633,73 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         if (typeof window !== 'undefined' && !window.confirm(t('batch.confirmDelete').replace('{n}', String(ids.length)))) return
         const value = await run('delete_many', { ids })
         if (value) setChecked([])
+      }
+
+      const importFile = async (event) => {
+        const input = event.target
+        const file = input.files && input.files[0]
+        if (!file) return
+        const sid = sessionIdRef.current
+        try {
+          const text = await file.text()
+          if (sid !== sessionIdRef.current) return
+          let board
+          try {
+            board = JSON.parse(text.replace(/^\uFEFF/, ''))
+          } catch {
+            showError(t('io.invalidFile'))
+            return
+          }
+          const value = await run('import', { board })
+          if (sid !== sessionIdRef.current) return
+          if (value && value.conflict) {
+            setConflictError(null)
+            setConflict({ board, local: value.local || {}, imported: value.imported || {} })
+          }
+        } catch (caught) {
+          if (sid === sessionIdRef.current) showError(caught)
+        } finally {
+          input.value = ''
+        }
+      }
+
+      const resolveConflict = async (overwrite) => {
+        const current = conflict
+        if (!current) return
+        if (!overwrite) {
+          setConflict(null)
+          setConflictError(null)
+          return
+        }
+        const value = await run('import', { board: current.board, overwrite: true })
+        if (value) {
+          setConflict(null)
+          setConflictError(null)
+        } else {
+          setConflictError(t('io.overwriteFailed'))
+        }
+      }
+
+      const exportItem = async (target) => {
+        if (!target) return t('io.exportFailed')
+        const value = await run('export', { id: target.id })
+        if (!value || !value.board) return t('io.exportFailed')
+        const safe = String(target.title || '')
+          .replace(/[\\/:*?"<>|]+/g, '-')
+          .replace(/\s+/g, ' ')
+          .replace(/^[.\s]+|[.\s]+$/g, '')
+          .slice(0, 60)
+        const blob = new Blob([JSON.stringify(value.board, null, 2)], { type: 'application/json' })
+        const url = URL.createObjectURL(blob)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'kanban-' + (safe || String(target.id)) + '.json'
+        link.style.display = 'none'
+        document.body.appendChild(link)
+        link.click()
+        document.body.removeChild(link)
+        URL.revokeObjectURL(url)
+        return null
       }
 
       const items = board ? board.items : []
@@ -782,6 +909,13 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         h('span', { className: 'dsh-kanban-spacer' }),
         batchMode ? renderBatchControls() : [
           h('button', { key: 'add', type: 'button', className: 'dsh-kanban-btn dsh-kanban-btn-info', onClick: () => setSelected({ kind: 'new' }), disabled: busy }, t('header.add')),
+          h('button', {
+            key: 'import',
+            type: 'button',
+            className: 'dsh-kanban-btn',
+            disabled: busy,
+            onClick: () => { if (importInputRef.current) importInputRef.current.click() },
+          }, t('io.import')),
           h('button', { key: 'batch', type: 'button', className: 'dsh-kanban-btn', onClick: () => { setBatchMode(true); setChecked([]); setMoveMenuOpen(false) }, disabled: busy || roots.length === 0 }, t('batch.toggle')),
         ],
       )
@@ -819,12 +953,61 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
             busy,
             onSave: saveEditor,
             onChildAdd: addChild,
+            onExport: exportItem,
           }),
+        ),
+      ) : null
+
+      const conflictDialog = conflict ? h('div', {
+        className: 'dsh-kanban-overlay',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) setConflict(null)
+        },
+      },
+        h('div', {
+          className: 'dsh-kanban-dialog dsh-kanban-conflict',
+          role: 'dialog',
+          'aria-modal': true,
+          'aria-label': t('io.conflictTitle'),
+        },
+          h('div', { className: 'dsh-kanban-conflict-body' },
+            h('div', { className: 'dsh-kanban-conflict-title' }, t('io.conflictTitle')),
+            h('div', { className: 'dsh-kanban-sub' }, t('io.conflictHint')),
+            h('div', { className: 'dsh-kanban-conflict-item' }, t('io.localItem') + '：' + (conflict.local && conflict.local.title ? conflict.local.title : '')),
+            h('div', { className: 'dsh-kanban-sub' }, t('io.localTime') + '：' + formatDateTime(conflict.local && conflict.local.updatedAt)),
+            h('div', { className: 'dsh-kanban-conflict-item' }, t('io.importItem') + '：' + (conflict.imported && conflict.imported.title ? conflict.imported.title : '')),
+            h('div', { className: 'dsh-kanban-sub' }, t('io.importTime') + '：' + formatDateTime(conflict.imported && conflict.imported.updatedAt)),
+            conflictError ? h('div', { className: 'dsh-kanban-error', role: 'alert' }, conflictError) : null,
+            h('div', { className: 'dsh-kanban-row dsh-kanban-conflict-actions' },
+              h('button', {
+                type: 'button',
+                className: 'dsh-kanban-btn dsh-kanban-btn-danger',
+                disabled: busy,
+                onClick: () => resolveConflict(true),
+              }, t('io.overwrite')),
+              h('button', {
+                type: 'button',
+                ref: ignoreBtnRef,
+                className: 'dsh-kanban-btn',
+                disabled: busy,
+                onClick: () => resolveConflict(false),
+              }, t('io.ignore')),
+            ),
+          ),
         ),
       ) : null
 
       return h('div', { className: 'dsh-kanban-root' },
         h('style', null, CSS),
+        h('input', {
+          ref: importInputRef,
+          type: 'file',
+          accept: 'application/json,.json',
+          style: { display: 'none' },
+          'aria-hidden': true,
+          tabIndex: -1,
+          onChange: importFile,
+        }),
         h('div', {
           className: 'dsh-kanban-inner',
           onScroll: (event) => {
@@ -850,6 +1033,9 @@ body:has(.dsh-kanban-root) .timeline-dock { display: none; }
         dialog && ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined'
           ? ReactDOM.createPortal(dialog, document.body)
           : dialog,
+        conflictDialog && ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined'
+          ? ReactDOM.createPortal(conflictDialog, document.body)
+          : conflictDialog,
       )
     }
 

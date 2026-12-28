@@ -19,12 +19,12 @@
 ## 数据
 
 - 一个 SQLite 文件：默认 `DSH_HOME/kanban/kanban.db`，可在 `cordis.patch.yml` 用 `config.dbPath` 改。
-- 表：`domains`（工作区）、`items`（条目；`parent_id` 自引用成任务树，`flag` 处置标记，`shared` 全局共享标记）、`decisions`（决策历史）、`settings`（状态名称/顺序/颜色）。旧 `subtasks` 表已废弃，子任务即 `parent_id` 指向父条目的 item。
+- 表：`domains`（工作区）、`items`（条目；`uid` 全局唯一标识，`parent_id` 自引用成任务树，`flag` 处置标记，`shared` 全局共享标记）、`decisions`（决策历史）、`settings`（状态名称/顺序/颜色）。旧 `subtasks` 表已废弃，子任务即 `parent_id` 指向父条目的 item。
 - 全局共享：`items.shared = 1` 的条目在任意工作区可见。可见性按「本域条目 + 所有共享条目 + 共享条目的全部后代」计算，共享向下继承，子任务不单独控制可见性；编辑/删除共享条目按全局 id 操作，处处生效（同一条数据）。若共享条目的父条目在当前工作区不可见，它会被提升为顶层显示。
 - 不记录变更历史：旧库可能留有 `item_events` 表，已不再读写，保留不动（新建库不再创建该表）。
 - 状态键固定为 `decide` / `todo` / `doing` / `review` / `done`，默认显示名 待拍板 / 待立项 / 进行中 / 待验收 / 已完成。
 - 条目按会话所属工作区路径分域，但 `shared` 条目跨域可见；停用插件后数据保留。
-- 旧库自动迁移（`PRAGMA user_version` = 3，幂等）：迁移前用 `VACUUM INTO` 在同目录留一份 `kanban.db.pre-v3.bak`（已存在则跳过）；缺 `shared` 列时重建 `items` 表并补 `shared`（旧行填 0）；旧 `backlog` 条目全部迁为 `todo`；删除 `priority` 列；旧 `subtasks` 迁成子 item（`done=1` → `done`，否则 `todo`，挂在原 `item_id` 下）；`settings.statuses` 中 `decide`/`doing`/`done` 的自定义名称、颜色和相对顺序保留，`todo`/`review` 用默认值。
+- 旧库自动迁移（`PRAGMA user_version` = 4，幂等）：迁移前用 `VACUUM INTO` 在同目录留一份 `kanban.db.pre-v4.bak`（已存在则跳过）；缺 `parent_id`/`flag` 等列、含旧 `priority` 列或旧 `backlog` 状态时重建 `items` 表；旧 `subtasks` 迁成子 item（`done=1` → `done`，否则 `todo`，挂在原 `item_id` 下）；缺 `shared` 列时用 `ALTER TABLE` 补列（旧行填 0，保留任务树与处置标记）；缺 `uid` 列时用 `ALTER TABLE` 补列（同样保留 `parent_id`/`flag`/`shared`），再用 JS 逐行给 `uid IS NULL` 的行补随机 UUID，随后由 SCHEMA 建唯一索引 `items_uid`；`settings.statuses` 中 `decide`/`doing`/`done` 的自定义名称、颜色和相对顺序保留，`todo`/`review` 用默认值。
 
 ## Agent 工具 `kanban`
 
@@ -43,8 +43,21 @@
 | `move_many` | 批量改状态（最多 2000 条） | `ids`、`status` |
 | `delete_many` | 批量删除（最多 2000 条） | `ids` |
 | `subtask_add` / `subtask_toggle` / `subtask_rename` / `subtask_delete` | 兼容别名：在父条目下建子 item（默认 `todo`）/ 子 item 在 `done` 与 `todo` 间切换 / 改子 item 标题 / 删除子 item | 见工具描述 |
+| `export` | 导出单条条目（连同子任务树与决策历史）为 `dsh-kanban-item` JSON 文本 | `id` |
+| `import` | 导入 `dsh-kanban-item` 文档（`board`，对象或 JSON 字符串）；根 uid 冲突时返回冲突信息，传 `overwrite: true` 才覆盖 | `board` |
 
 `add` / `update` 可传 `shared: true|false` 控制全局共享（默认 false）；共享继承给子任务。`list` 与 `get` 中共享条目前会标 `[共享]`。
+
+## 导入/导出
+
+- 单条导入/导出：导出某条条目时连同其整个子任务树与各节点的决策历史一起打包成一个分支（JSON，`format: "dsh-kanban-item"`、`version: 1`），不提供整板或批量导出。
+- 导出格式：`{ format, version, exportedAt, root }`；每个节点含 `uid / parentUid / title / status / flag / shared / note / createdAt / updatedAt / closedAt / decisions / children`（递归），决策含 `question / answer / decision / sessionId / createdAt`。
+- 导入只按分支根条目的 `uid` 判冲突：本地已存在同 uid 时返回双方修改时间与标题，不写入；选择覆盖（`overwrite: true`）会删除本地老条目（级联删除其子任务与决策）后插入导入分支，忽略则保持本地不变。
+- 冲突判定按整库（不限当前工作区）：`uid` 在整个数据库内唯一，所以同一数据库里把分支导入到另一个工作区同样会命中冲突；`overwrite: true` 会删除那个已存在的条目（可能在别的域），再插入到当前工作区。
+- 不冲突时整条分支全盘插入，保留导入的时间戳（`createdAt`/`updatedAt`/`closedAt`）、状态、处置标记与共享标记；子任务与决策随父整体替换，不做细粒度合并。
+- 子级 uid 一律重新生成：导入只保留分支根条目的 uid，所有后代都换成新的随机 uid（父子挂接按导入时新生成的本地 id，不依赖导出文件里的子 uid），因此重复导入同一分支不会因子 uid 撞号。
+- 根条目的 `parentUid` 按 uid 在当前库查找本地父条目，找到则挂到其下，否则作为顶层插入。
+- 界面与 agent 工具入口：筛选条「导入」按钮（选 JSON 文件，冲突时弹窗选覆盖/忽略）、编辑弹窗「导出」按钮（导当前条，下载 JSON）；agent 用 `kanban` 工具的 `export` / `import` action。
 
 ## 限制
 

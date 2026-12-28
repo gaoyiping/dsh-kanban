@@ -1,5 +1,6 @@
 /** Host half of the Kanban bundle: one local SQLite board per workspace, an agent tool, a runtime-context summary, and the Client RPC channel. */
 import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
@@ -19,7 +20,7 @@ const STATUS_DEFAULTS = [
 const FLAGS = ['pause', 'shelve', 'reject']
 const FLAG_LABELS = { pause: '暂缓', shelve: '搁置', reject: '不做' }
 const SUSPENDED_FLAGS = ['pause', 'shelve']
-const SCHEMA_VERSION = 3
+const SCHEMA_VERSION = 4
 const MAX_NOTE_SUMMARY = 240
 const MAX_DECIDE_LINES = 12
 
@@ -27,6 +28,7 @@ function itemsTableSql(tableName) {
   return `CREATE TABLE IF NOT EXISTS ${tableName} (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   domain_key TEXT NOT NULL REFERENCES domains(domain_key) ON DELETE CASCADE,
+  uid TEXT,
   parent_id INTEGER REFERENCES items(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('decide','todo','doing','review','done')),
@@ -51,6 +53,7 @@ CREATE TABLE IF NOT EXISTS domains (
 ${itemsTableSql('items')};
 CREATE INDEX IF NOT EXISTS items_domain_status ON items(domain_key, status);
 CREATE INDEX IF NOT EXISTS items_parent ON items(parent_id, position);
+CREATE UNIQUE INDEX IF NOT EXISTS items_uid ON items(uid);
 CREATE TABLE IF NOT EXISTS decisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -145,6 +148,12 @@ function migrateSubtasks(db) {
     ORDER BY s.item_id, s.position, s.id`)
 }
 
+function backfillItemUids(db) {
+  const rows = db.prepare('SELECT id FROM items WHERE uid IS NULL').all()
+  const update = db.prepare('UPDATE items SET uid = ? WHERE id = ?')
+  for (const row of rows) update.run(randomUUID(), Number(row.id))
+}
+
 function migrateStatusesSetting(db) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('statuses')
   if (!row) return
@@ -195,8 +204,9 @@ function migrate(db, dbPath) {
   const needsRebuild = !columns.includes('parent_id') || !columns.includes('flag') || columns.includes('priority')
     || itemsSql.includes("'backlog'") || !itemsSql.includes("'review'")
   const needsShared = !columns.includes('shared')
+  const needsUid = !columns.includes('uid')
   const hasSubtasks = tableExists(db, 'subtasks')
-  if (!needsRebuild && !needsShared && !hasSubtasks && version >= SCHEMA_VERSION) {
+  if (!needsRebuild && !needsShared && !needsUid && !hasSubtasks && version >= SCHEMA_VERSION) {
     db.exec(SCHEMA)
     return
   }
@@ -214,6 +224,12 @@ function migrate(db, dbPath) {
       if (!tableColumns(db, 'items').includes('shared')) {
         db.exec('ALTER TABLE items ADD COLUMN shared INTEGER NOT NULL DEFAULT 0')
       }
+      // v3 库已有 parent_id/flag/shared，仅缺 uid：同样用 ALTER 补列并逐行补随机 UUID，
+      // 绝不重建（重建会把 parent_id/flag 置空）。唯一索引由下方 SCHEMA 创建。
+      if (!tableColumns(db, 'items').includes('uid')) {
+        db.exec('ALTER TABLE items ADD COLUMN uid TEXT')
+      }
+      backfillItemUids(db)
       migrateStatusesSetting(db)
       db.exec(SCHEMA)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
@@ -339,6 +355,7 @@ function requireId(value) {
 function toItem(row) {
   return {
     id: Number(row.id),
+    uid: row.uid ?? null,
     parentId: row.parent_id === null || row.parent_id === undefined ? null : Number(row.parent_id),
     title: row.title,
     status: row.status,
@@ -368,7 +385,7 @@ function touchDomain(db, domainKey, workspacePath, title) {
   }
 }
 
-const ITEM_COLUMNS = 'id, parent_id, title, status, flag, shared, note, position, created_at, updated_at, closed_at'
+const ITEM_COLUMNS = 'id, uid, parent_id, title, status, flag, shared, note, position, created_at, updated_at, closed_at'
 
 function itemRows(db, domainKey) {
   return db.prepare(`WITH RECURSIVE shared_tree(id) AS (
@@ -562,8 +579,8 @@ function addItem(db, domainKey, input) {
       if (!parent) throw new KanbanError('kanban/not-found', `父条目 #${parentId} 不存在`)
     }
     const position = nextPosition(db, status, parentId)
-    const result = db.prepare('INSERT INTO items (domain_key, parent_id, title, status, flag, note, position, shared, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(domainKey, parentId, title, status, flag, note, position, shared, at, at, status === 'done' ? at : null)
+    const result = db.prepare('INSERT INTO items (domain_key, uid, parent_id, title, status, flag, note, position, shared, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(domainKey, randomUUID(), parentId, title, status, flag, note, position, shared, at, at, status === 'done' ? at : null)
     const id = Number(result.lastInsertRowid)
     touchAncestors(db, parentId, at)
     return getItem(db, domainKey, id)
@@ -734,6 +751,161 @@ function completeDescendants(db, parentId, at) {
     db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE id = ?')
       .run('done', position, at, at, Number(row.id))
   }
+}
+
+const EXPORT_FORMAT = 'dsh-kanban-item'
+const EXPORT_VERSION = 1
+
+function exportNode(item, parentUid) {
+  return {
+    uid: item.uid ?? null,
+    parentUid,
+    title: item.title,
+    status: item.status,
+    flag: item.flag ?? null,
+    shared: Boolean(item.shared),
+    note: item.note,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    closedAt: item.closedAt ?? null,
+    decisions: (item.decisions ?? []).map((decision) => ({
+      question: decision.question,
+      answer: decision.answer,
+      decision: decision.decision,
+      sessionId: decision.sessionId ?? null,
+      createdAt: decision.createdAt,
+    })),
+    children: (item.children ?? []).map((child) => exportNode(child, item.uid ?? null)),
+  }
+}
+
+function exportItem(db, domainKey, id) {
+  const item = getItem(db, domainKey, id)
+  if (!item) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
+  let parentUid = null
+  if (item.parentId !== null) {
+    const parent = db.prepare('SELECT uid FROM items WHERE id = ?').get(item.parentId)
+    parentUid = parent?.uid ?? null
+  }
+  return {
+    format: EXPORT_FORMAT,
+    version: EXPORT_VERSION,
+    exportedAt: Date.now(),
+    root: exportNode(item, parentUid),
+  }
+}
+
+function parseBoardPayload(value) {
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value)
+    } catch {
+      throw new KanbanError('kanban/bad-request', 'board 不是有效的 JSON')
+    }
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value
+  throw new KanbanError('kanban/bad-request', '缺少要导入的 board 数据')
+}
+
+function cleanImportUid(value) {
+  const uid = typeof value === 'string' ? value.trim() : ''
+  return uid === '' ? randomUUID() : uid.slice(0, 200)
+}
+
+function cleanImportTimestamp(value, fallback) {
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback
+}
+
+function normalizeImportNode(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) {
+    throw new KanbanError('kanban/bad-request', '导入数据缺少条目节点')
+  }
+  const title = cleanTitle(node.title)
+  let status = normalizeStatus(node.status, 'decide')
+  const flag = normalizeFlag(node.flag, null)
+  if (flag === 'reject') status = 'done'
+  const now = Date.now()
+  const createdAt = cleanImportTimestamp(node.createdAt, now)
+  const updatedAt = cleanImportTimestamp(node.updatedAt, createdAt)
+  const closedRaw = node.closedAt === null || node.closedAt === undefined || node.closedAt === ''
+    ? null
+    : Number(node.closedAt)
+  const closedAt = closedRaw !== null && Number.isFinite(closedRaw) && closedRaw > 0 ? Math.trunc(closedRaw) : null
+  return {
+    uid: cleanImportUid(node.uid),
+    parentUid: typeof node.parentUid === 'string' && node.parentUid.trim() !== '' ? node.parentUid.trim() : null,
+    title,
+    status,
+    flag,
+    shared: Boolean(node.shared),
+    note: cleanNote(node.note),
+    createdAt,
+    updatedAt,
+    closedAt,
+    decisions: (Array.isArray(node.decisions) ? node.decisions : [])
+      .filter((decision) => decision && typeof decision === 'object' && !Array.isArray(decision))
+      .map((decision) => ({
+        question: cleanNote(decision.question),
+        answer: cleanNote(decision.answer),
+        decision: cleanNote(decision.decision),
+        sessionId: typeof decision.sessionId === 'string' && decision.sessionId !== '' ? decision.sessionId : null,
+        createdAt: cleanImportTimestamp(decision.createdAt, createdAt),
+      }))
+      .filter((decision) => decision.decision !== ''),
+    children: (Array.isArray(node.children) ? node.children : []).map((child) => normalizeImportNode(child)),
+  }
+}
+
+// 导入只按分支根条目的 uid 判身份：根保留 uid，所有后代一律重新生成 uid，
+// 因此子级不会与本地撞号，也不沿用导出文件里的子 uid。
+function importItem(db, domainKey, payload, overwrite) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+    || payload.format !== EXPORT_FORMAT || payload.version !== EXPORT_VERSION) {
+    throw new KanbanError('kanban/bad-request', '导入数据格式不正确（需要 dsh-kanban-item v1）')
+  }
+  const rootRaw = payload.root
+  if (!rootRaw || typeof rootRaw !== 'object' || Array.isArray(rootRaw)) {
+    throw new KanbanError('kanban/bad-request', '导入数据缺少根条目')
+  }
+  const root = normalizeImportNode(rootRaw)
+  const local = db.prepare('SELECT id, updated_at, title FROM items WHERE uid = ?').get(root.uid)
+  if (local && !overwrite) {
+    return {
+      conflict: true,
+      local: { updatedAt: Number(local.updated_at), title: local.title },
+      imported: { updatedAt: root.updatedAt, title: root.title },
+    }
+  }
+  return withTransaction(db, () => {
+    if (local) db.prepare('DELETE FROM items WHERE id = ?').run(Number(local.id))
+    const findByUid = db.prepare('SELECT id FROM items WHERE uid = ?')
+    const insertItem = db.prepare('INSERT INTO items (domain_key, uid, parent_id, title, status, flag, note, shared, position, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    const insertDecision = db.prepare('INSERT INTO decisions (item_id, domain_key, question, answer, decision, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    let imported = 0
+    const insertNode = (node, parentId, isRoot) => {
+      const uid = isRoot ? root.uid : randomUUID()
+      const position = nextPosition(db, node.status, parentId)
+      const result = insertItem.run(
+        domainKey, uid, parentId, node.title, node.status, node.flag, node.note,
+        node.shared ? 1 : 0, position, node.createdAt, node.updatedAt, node.closedAt,
+      )
+      const id = Number(result.lastInsertRowid)
+      imported++
+      for (const decision of node.decisions) {
+        insertDecision.run(id, domainKey, decision.question, decision.answer, decision.decision, decision.sessionId, decision.createdAt)
+      }
+      for (const child of node.children) insertNode(child, id, false)
+      return id
+    }
+    const parentRow = root.parentUid === null ? null : findByUid.get(root.parentUid)
+    // 仅当父条目在当前工作区可见时才挂接，避免隐藏的跨域父子关系与删父级联误删。
+    const visibleParent = parentRow ? getItem(db, domainKey, Number(parentRow.id)) : null
+    const rootParentId = visibleParent ? Number(parentRow.id) : null
+    const rootId = insertNode(root, rootParentId, true)
+    if (rootParentId !== null) touchAncestors(db, rootParentId, Date.now())
+    return { conflict: false, imported, rootId, rootUid: root.uid }
+  })
 }
 
 function requireChildRow(db, domainKey, childId) {
@@ -933,13 +1105,13 @@ function rpcError(code, message) {
 function buildTool(ctx, db) {
   return {
     name: 'kanban',
-    description: 'Read and update the current workspace\'s kanban board (local SQLite; columns keyed decide, todo, doing, review, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. Items form a task tree: top-level items have parent_id NULL, and subtasks are full items (same status, flag, note and decision fields) that hang under a parent via parent_id. "list" shows root items only and hides paused/shelved ones unless include_suspended is true; "get" returns one item with its nested subtask tree and decision history. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review. "flag" sets one disposition flag: pause (on hold), shelve (shelved) or reject (won\'t do; setting it closes the item as done); pass an empty string to clear it. pause/shelve items are hidden from the default view. Moving an item to done completes its open subtasks; deleting an item deletes its whole subtree. Items marked shared (shared: true on add/update) are visible in every workspace: sharing inherits to their subtasks, and edits or deletes apply to the same item everywhere. The board is scoped to the session\'s workspace directory.',
+    description: 'Read and update the current workspace\'s kanban board (local SQLite; columns keyed decide, todo, doing, review, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. Items form a task tree: top-level items have parent_id NULL, and subtasks are full items (same status, flag, note and decision fields) that hang under a parent via parent_id. "list" shows root items only and hides paused/shelved ones unless include_suspended is true; "get" returns one item with its nested subtask tree and decision history. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review. "flag" sets one disposition flag: pause (on hold), shelve (shelved) or reject (won\'t do; setting it closes the item as done); pass an empty string to clear it. pause/shelve items are hidden from the default view. Moving an item to done completes its open subtasks; deleting an item deletes its whole subtree. Items marked shared (shared: true on add/update) are visible in every workspace: sharing inherits to their subtasks, and edits or deletes apply to the same item everywhere. "export" serializes one item together with its full subtask tree and decision history as a portable JSON document (format dsh-kanban-item, version 1). "import" inserts such a document — passed as board (object or JSON string) — into the current workspace as one branch. Import identifies the branch only by its root item\'s uid: if that uid already exists locally, import returns the local and imported modification times without writing anything; retry with overwrite: true to delete the local item (with its subtasks and decisions) and insert the imported branch instead. Without a conflict the whole branch is inserted. Imported descendants always receive fresh uids; only the root keeps its uid. The board is scoped to the session\'s workspace directory.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'get', 'add', 'update', 'move', 'flag', 'note', 'decide', 'decision_delete', 'delete', 'move_many', 'delete_many', 'subtask_add', 'subtask_toggle', 'subtask_rename', 'subtask_delete'], description: 'Operation to perform.' },
-        id: { type: 'integer', description: 'Item id. Required for get, update, move, flag, note, decide, delete, and subtask_add (the parent item).' },
+        action: { type: 'string', enum: ['list', 'get', 'add', 'update', 'move', 'flag', 'note', 'decide', 'decision_delete', 'delete', 'move_many', 'delete_many', 'subtask_add', 'subtask_toggle', 'subtask_rename', 'subtask_delete', 'export', 'import'], description: 'Operation to perform.' },
+        id: { type: 'integer', description: 'Item id. Required for get, update, move, flag, note, decide, delete, export, and subtask_add (the parent item).' },
         ids: { type: 'array', items: { type: 'integer' }, description: 'Item ids. Required for move_many and delete_many.' },
         title: { type: 'string', description: 'Item title. Required for add; optional for update.' },
         parent_id: { type: 'integer', description: 'Parent item id. Optional for add: creates a subtask under that item. Omit for a top-level item.' },
@@ -956,6 +1128,8 @@ function buildTool(ctx, db) {
         subtask: { type: 'integer', description: 'Subtask item id. Required for subtask_toggle, subtask_rename, subtask_delete (legacy aliases that operate on a child item).' },
         done: { type: 'boolean', description: 'Target done flag for subtask_toggle; omit to toggle.' },
         shared: { type: 'boolean', description: 'For add/update: mark the item globally shared so it is visible in every workspace (sharing inherits to its subtasks). Optional; default false.' },
+        board: { anyOf: [{ type: 'object' }, { type: 'string' }], description: 'For import: the exported dsh-kanban-item document, as a JSON object or a JSON string (e.g. the text produced by export).' },
+        overwrite: { type: 'boolean', description: 'For import: when the branch root uid already exists locally, pass true to replace the local item (and its subtasks and decisions) with the imported branch. Without it, a conflict is reported and nothing is written.' },
       },
       required: ['action'],
     },
@@ -1055,6 +1229,19 @@ function buildTool(ctx, db) {
           const item = deleteSubtask(db, domainKey, requireId(args.subtask))
           return `已删除子任务，当前子任务 ${item.subtaskDone}/${item.subtaskTotal}`
         }
+        case 'export': {
+          const id = requireId(args.id)
+          return JSON.stringify(exportItem(db, domainKey, id), null, 2)
+        }
+        case 'import': {
+          touchDomain(db, domainKey, workspacePath, title)
+          const payload = parseBoardPayload(args.board)
+          const result = importItem(db, domainKey, payload, args.overwrite === true)
+          if (result.conflict) {
+            return `导入冲突：本地已有同一分支（按内部唯一标识识别，非卡片 #编号）「${result.local.title}」（本地更新 ${formatTime(result.local.updatedAt)}，导入更新 ${formatTime(result.imported.updatedAt)}）。该条目可能在其它工作区或已共享。传 overwrite: true 会删除原条目及其子任务/决策并移到当前工作区（不可恢复）；否则保持本地不变。`
+          }
+          return `已导入 ${result.imported} 条（根条目 #${result.rootId}）`
+        }
         default:
           throw new KanbanError('kanban/bad-request', `未知 action：${String(action)}`)
       }
@@ -1148,6 +1335,17 @@ function buildRpcHandler(ctx, db) {
           touchDomain(db, domainKey, workspacePath, title)
           const item = deleteSubtask(db, domainKey, requireId(request.subtask))
           return ok({ item, snapshot: snapshot() })
+        }
+        case 'export': {
+          const board = exportItem(db, domainKey, requireId(request.id))
+          return ok({ board })
+        }
+        case 'import': {
+          touchDomain(db, domainKey, workspacePath, title)
+          const payload = parseBoardPayload(request.board)
+          const result = importItem(db, domainKey, payload, request.overwrite === true)
+          if (result.conflict) return ok(result)
+          return ok({ ...result, snapshot: snapshot() })
         }
         default:
           return rpcError('kanban/bad-request', `未知方法：${String(method)}`)
