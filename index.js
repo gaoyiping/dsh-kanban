@@ -22,7 +22,6 @@ const SUSPENDED_FLAGS = ['pause', 'shelve']
 const SCHEMA_VERSION = 2
 const MAX_NOTE_SUMMARY = 240
 const MAX_DECIDE_LINES = 12
-const MAX_EVENT_LINES = 10
 
 function itemsTableSql(tableName) {
   return `CREATE TABLE IF NOT EXISTS ${tableName} (
@@ -51,17 +50,6 @@ CREATE TABLE IF NOT EXISTS domains (
 ${itemsTableSql('items')};
 CREATE INDEX IF NOT EXISTS items_domain_status ON items(domain_key, status);
 CREATE INDEX IF NOT EXISTS items_parent ON items(parent_id, position);
-CREATE TABLE IF NOT EXISTS item_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-  domain_key TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  from_value TEXT,
-  to_value TEXT,
-  session_id TEXT,
-  at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS item_events_item ON item_events(item_id, at);
 CREATE TABLE IF NOT EXISTS decisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -483,22 +471,20 @@ function addDecision(db, domainKey, id, input, sessionId) {
   return withTransaction(db, () => {
     db.prepare('INSERT INTO decisions (item_id, domain_key, question, answer, decision, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, domainKey, question, answer, decision, sessionId ?? null, at)
-    addEvent(db, id, domainKey, 'decision', null, decision, sessionId, at)
     touchItem(db, domainKey, id, at)
     touchAncestors(db, domainKey, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
 
-function deleteDecision(db, domainKey, decisionId, sessionId) {
-  const row = db.prepare('SELECT id, item_id, decision FROM decisions WHERE domain_key = ? AND id = ?').get(domainKey, decisionId)
+function deleteDecision(db, domainKey, decisionId) {
+  const row = db.prepare('SELECT item_id FROM decisions WHERE domain_key = ? AND id = ?').get(domainKey, decisionId)
   if (!row) throw new KanbanError('kanban/not-found', `决策 #${decisionId} 不存在`)
   const itemId = Number(row.item_id)
   const at = Date.now()
   return withTransaction(db, () => {
     const owner = db.prepare('SELECT parent_id FROM items WHERE domain_key = ? AND id = ?').get(domainKey, itemId)
     db.prepare('DELETE FROM decisions WHERE domain_key = ? AND id = ?').run(domainKey, decisionId)
-    addEvent(db, itemId, domainKey, 'decision', null, `删除决策「${oneLine(row.decision, 80)}」`, sessionId, at)
     touchItem(db, domainKey, itemId, at)
     touchAncestors(db, domainKey, owner?.parent_id ?? null, at)
     return getItem(db, domainKey, itemId)
@@ -519,23 +505,6 @@ function nextPosition(db, domainKey, status, parentId) {
   return Number(row?.max ?? 0) + 1
 }
 
-function addEvent(db, itemId, domainKey, kind, fromValue, toValue, sessionId, at) {
-  db.prepare('INSERT INTO item_events (item_id, domain_key, kind, from_value, to_value, session_id, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(itemId, domainKey, kind, fromValue ?? null, toValue ?? null, sessionId ?? null, at)
-}
-
-function listEvents(db, itemId) {
-  const rows = db.prepare('SELECT id, kind, from_value, to_value, session_id, at FROM item_events WHERE item_id = ? ORDER BY at DESC, id DESC LIMIT 50').all(itemId)
-  return rows.map((row) => ({
-    id: Number(row.id),
-    kind: row.kind,
-    fromValue: row.from_value,
-    toValue: row.to_value,
-    sessionId: row.session_id,
-    at: Number(row.at),
-  }))
-}
-
 function buildSnapshot(db, domainKey, workspacePath, fallbackTitle) {
   const domain = readDomain(db, domainKey)
   const items = listItems(db, domainKey)
@@ -553,7 +522,7 @@ function buildSnapshot(db, domainKey, workspacePath, fallbackTitle) {
   }
 }
 
-function addItem(db, domainKey, input, sessionId) {
+function addItem(db, domainKey, input) {
   const title = cleanTitle(input.title)
   let status = normalizeStatus(input.status, 'decide')
   const note = cleanNote(input.note)
@@ -572,13 +541,12 @@ function addItem(db, domainKey, input, sessionId) {
     const result = db.prepare('INSERT INTO items (domain_key, parent_id, title, status, flag, note, position, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(domainKey, parentId, title, status, flag, note, position, at, at, status === 'done' ? at : null)
     const id = Number(result.lastInsertRowid)
-    addEvent(db, id, domainKey, 'created', null, status, sessionId, at)
     touchAncestors(db, domainKey, parentId, at)
     return getItem(db, domainKey, id)
   })
 }
 
-function updateItem(db, domainKey, id, input, sessionId) {
+function updateItem(db, domainKey, id, input) {
   const existing = getItem(db, domainKey, id)
   if (!existing) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
   const nextTitle = input.title === undefined ? existing.title : cleanTitle(input.title)
@@ -590,14 +558,12 @@ function updateItem(db, domainKey, id, input, sessionId) {
   return withTransaction(db, () => {
     db.prepare('UPDATE items SET title = ?, note = ?, updated_at = ? WHERE domain_key = ? AND id = ?')
       .run(nextTitle, nextNote, at, domainKey, id)
-    if (changedTitle) addEvent(db, id, domainKey, 'title', existing.title, nextTitle, sessionId, at)
-    if (changedNote) addEvent(db, id, domainKey, 'note', null, nextNote, sessionId, at)
     touchAncestors(db, domainKey, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
 
-function moveItem(db, domainKey, id, statusValue, sessionId) {
+function moveItem(db, domainKey, id, statusValue) {
   const status = normalizeStatus(statusValue, null)
   if (status === null) throw new KanbanError('kanban/bad-request', 'move 需要 status')
   const existing = getItem(db, domainKey, id)
@@ -610,19 +576,17 @@ function moveItem(db, domainKey, id, statusValue, sessionId) {
       const position = nextPosition(db, domainKey, status, existing.parentId)
       db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE domain_key = ? AND id = ?')
         .run(status, position, at, status === 'done' ? at : null, domainKey, id)
-      addEvent(db, id, domainKey, 'status', existing.status, status, sessionId, at)
-      if (status === 'done') completeDescendants(db, domainKey, id, sessionId, at)
+      if (status === 'done') completeDescendants(db, domainKey, id, at)
     }
     if (clearReject) {
       db.prepare('UPDATE items SET flag = NULL, updated_at = ? WHERE domain_key = ? AND id = ?').run(at, domainKey, id)
-      addEvent(db, id, domainKey, 'flag', 'reject', null, sessionId, at)
     }
     touchAncestors(db, domainKey, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
 }
 
-function appendNote(db, domainKey, id, textValue, sessionId) {
+function appendNote(db, domainKey, id, textValue) {
   const text = cleanNote(textValue)
   if (text === '') throw new KanbanError('kanban/bad-request', '追加的进度不能为空')
   const existing = getItem(db, domainKey, id)
@@ -632,7 +596,6 @@ function appendNote(db, domainKey, id, textValue, sessionId) {
   return withTransaction(db, () => {
     db.prepare('UPDATE items SET note = ?, updated_at = ? WHERE domain_key = ? AND id = ?')
       .run(nextNote, at, domainKey, id)
-    addEvent(db, id, domainKey, 'append', null, text, sessionId, at)
     touchAncestors(db, domainKey, existing.parentId, at)
     return getItem(db, domainKey, id)
   })
@@ -649,7 +612,7 @@ function deleteItem(db, domainKey, id) {
   return existing
 }
 
-function setFlag(db, domainKey, id, flagValue, sessionId) {
+function setFlag(db, domainKey, id, flagValue) {
   const flag = normalizeFlag(flagValue, null)
   const existing = getItem(db, domainKey, id)
   if (!existing) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
@@ -661,14 +624,12 @@ function setFlag(db, domainKey, id, flagValue, sessionId) {
   return withTransaction(db, () => {
     if (changedFlag) {
       db.prepare('UPDATE items SET flag = ?, updated_at = ? WHERE domain_key = ? AND id = ?').run(flag, at, domainKey, id)
-      addEvent(db, id, domainKey, 'flag', existing.flag, flag, sessionId, at)
     }
     if (changedStatus) {
       const position = nextPosition(db, domainKey, nextStatus, existing.parentId)
       db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE domain_key = ? AND id = ?')
         .run(nextStatus, position, at, nextStatus === 'done' ? at : null, domainKey, id)
-      addEvent(db, id, domainKey, 'status', existing.status, nextStatus, sessionId, at)
-      if (nextStatus === 'done') completeDescendants(db, domainKey, id, sessionId, at)
+      if (nextStatus === 'done') completeDescendants(db, domainKey, id, at)
     }
     touchAncestors(db, domainKey, existing.parentId, at)
     return getItem(db, domainKey, id)
@@ -688,7 +649,7 @@ function requireIds(value) {
   return ids
 }
 
-function moveItems(db, domainKey, idsValue, statusValue, sessionId) {
+function moveItems(db, domainKey, idsValue, statusValue) {
   const ids = requireIds(idsValue)
   const status = normalizeStatus(statusValue, null)
   if (status === null) throw new KanbanError('kanban/bad-request', 'move_many 需要 status')
@@ -699,7 +660,7 @@ function moveItems(db, domainKey, idsValue, statusValue, sessionId) {
     const changesStatus = existing.status !== status
     const clearsReject = status !== 'done' && existing.flag === 'reject'
     if (!changesStatus && !clearsReject) continue
-    moveItem(db, domainKey, id, status, sessionId)
+    moveItem(db, domainKey, id, status)
     moved++
   }
   return { count: ids.length, moved, status }
@@ -733,23 +694,18 @@ function touchAncestors(db, domainKey, parentId, at) {
   }
 }
 
-function completeDescendants(db, domainKey, parentId, sessionId, at) {
+function completeDescendants(db, domainKey, parentId, at) {
   const rows = db.prepare(`WITH RECURSIVE tree(id, parent_id, status) AS (
       SELECT id, parent_id, status FROM items WHERE domain_key = ? AND parent_id = ?
       UNION ALL
       SELECT i.id, i.parent_id, i.status FROM items i JOIN tree t ON i.parent_id = t.id WHERE i.domain_key = ?
     ) SELECT id, parent_id, status FROM tree ORDER BY id`).all(domainKey, parentId, domainKey)
-  let completed = 0
   for (const row of rows) {
     if (row.status === 'done') continue
     const position = nextPosition(db, domainKey, 'done', row.parent_id === null ? null : Number(row.parent_id))
     db.prepare('UPDATE items SET status = ?, position = ?, updated_at = ?, closed_at = ? WHERE domain_key = ? AND id = ?')
       .run('done', position, at, at, domainKey, Number(row.id))
-    addEvent(db, Number(row.id), domainKey, 'status', row.status, 'done', sessionId, at)
-    completed++
   }
-  if (completed > 0) addEvent(db, parentId, domainKey, 'subtask', null, `父条目收口，自动完成 ${completed} 条子任务`, sessionId, at)
-  return completed
 }
 
 function requireChildRow(db, domainKey, childId) {
@@ -759,30 +715,30 @@ function requireChildRow(db, domainKey, childId) {
   return row
 }
 
-function addSubtask(db, domainKey, itemId, titleValue, sessionId) {
+function addSubtask(db, domainKey, itemId, titleValue) {
   const item = getItem(db, domainKey, itemId)
   if (!item) throw new KanbanError('kanban/not-found', `条目 #${itemId} 不存在`)
-  addItem(db, domainKey, { title: titleValue, parent_id: itemId, status: 'todo' }, sessionId)
+  addItem(db, domainKey, { title: titleValue, parent_id: itemId, status: 'todo' })
   return getItem(db, domainKey, itemId)
 }
 
-function setSubtaskDone(db, domainKey, subtaskId, doneValue, sessionId) {
+function setSubtaskDone(db, domainKey, subtaskId, doneValue) {
   const row = requireChildRow(db, domainKey, subtaskId)
   const parentId = Number(row.parent_id)
   const done = doneValue === undefined || doneValue === null ? row.status !== 'done' : Boolean(doneValue)
-  if ((row.status === 'done') !== done) moveItem(db, domainKey, subtaskId, done ? 'done' : 'todo', sessionId)
+  if ((row.status === 'done') !== done) moveItem(db, domainKey, subtaskId, done ? 'done' : 'todo')
   return getItem(db, domainKey, parentId)
 }
 
-function renameSubtask(db, domainKey, subtaskId, titleValue, sessionId) {
+function renameSubtask(db, domainKey, subtaskId, titleValue) {
   const row = requireChildRow(db, domainKey, subtaskId)
   const parentId = Number(row.parent_id)
   const title = cleanTitle(titleValue)
-  if (row.title !== title) updateItem(db, domainKey, subtaskId, { title }, sessionId)
+  if (row.title !== title) updateItem(db, domainKey, subtaskId, { title })
   return getItem(db, domainKey, parentId)
 }
 
-function deleteSubtask(db, domainKey, subtaskId, sessionId) {
+function deleteSubtask(db, domainKey, subtaskId) {
   const row = requireChildRow(db, domainKey, subtaskId)
   const parentId = Number(row.parent_id)
   deleteItem(db, domainKey, subtaskId)
@@ -863,21 +819,6 @@ function formatBoardText(snapshot, filter, includeSuspended) {
   return lines.join('\n')
 }
 
-function describeEvent(event, statuses) {
-  const label = (value) => (value === 'backlog' ? statusLabel(statuses, 'todo') : STATUSES.includes(value) ? statusLabel(statuses, value) : String(value ?? ''))
-  switch (event.kind) {
-    case 'created': return `创建（${label(event.toValue)}）`
-    case 'status': return `状态：${label(event.fromValue)} → ${label(event.toValue)}`
-    case 'title': return `标题：${event.fromValue ?? ''} → ${event.toValue ?? ''}`
-    case 'note': return '内容已更新'
-    case 'priority': return `优先级：${event.fromValue || '无'} → ${event.toValue || '无'}`
-    case 'flag': return `处置标记：${flagLabel(event.fromValue)} → ${flagLabel(event.toValue)}`
-    case 'append': return `追加进度：${oneLine(event.toValue, 120)}`
-    case 'subtask': return `子任务：${event.toValue ?? ''}`
-    default: return String(event.kind)
-  }
-}
-
 function appendChildLines(lines, children, depth, statuses) {
   for (const child of children ?? []) {
     const indent = '  '.repeat(depth)
@@ -890,7 +831,7 @@ function appendChildLines(lines, children, depth, statuses) {
   }
 }
 
-function formatItemDetail(item, events, statuses) {
+function formatItemDetail(item, statuses) {
   const lines = [`#${item.id} [${statusLabel(statuses, item.status)}]${item.flag ? ` [${flagLabel(item.flag)}]` : ''} ${item.title}`]
   if (item.note) lines.push(`内容：${item.note}`)
   if (item.subtaskTotal > 0) {
@@ -905,10 +846,6 @@ function formatItemDetail(item, events, statuses) {
       if (decision.question) lines.push(`    问：${oneLine(decision.question, 200)}`)
       if (decision.answer) lines.push(`    答：${oneLine(decision.answer, 200)}`)
     }
-  }
-  if (events.length > 0) {
-    lines.push('最近变更：')
-    for (const event of events.slice(0, MAX_EVENT_LINES)) lines.push(`- ${formatTime(event.at)} ${describeEvent(event, statuses)}`)
   }
   return lines.join('\n')
 }
@@ -946,7 +883,7 @@ function boardContextText(db, domainKey, title) {
     for (const item of decide.slice(0, MAX_DECIDE_LINES)) lines.push(`- #${item.id} ${item.title}`)
     if (decide.length > MAX_DECIDE_LINES) lines.push(`- …另有 ${decide.length - MAX_DECIDE_LINES} 条`)
   }
-  lines.push('完整看板在会话的「看板」标签页；用 kanban 工具查看或更新条目。')
+  lines.push('完整看板在会话的「项目看板」标签页；用 kanban 工具查看或更新条目。')
   return lines.join('\n')
 }
 
@@ -1010,33 +947,33 @@ function buildTool(ctx, db) {
           const id = requireId(args.id)
           const item = getItem(db, domainKey, id)
           if (!item) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
-          return formatItemDetail(item, listEvents(db, id), statuses())
+          return formatItemDetail(item, statuses())
         }
         case 'add': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = addItem(db, domainKey, args, sessionId)
+          const item = addItem(db, domainKey, args)
           return `已新增 #${item.id} [${statusLabel(statuses(), item.status)}] ${item.title}`
         }
         case 'update': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = updateItem(db, domainKey, requireId(args.id), args, sessionId)
+          const item = updateItem(db, domainKey, requireId(args.id), args)
           return `已更新 #${item.id} [${statusLabel(statuses(), item.status)}] ${item.title}`
         }
         case 'move': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = moveItem(db, domainKey, requireId(args.id), args.status, sessionId)
+          const item = moveItem(db, domainKey, requireId(args.id), args.status)
           return `#${item.id} 已移到「${statusLabel(statuses(), item.status)}」`
         }
         case 'flag': {
           touchDomain(db, domainKey, workspacePath, title)
           if (args.flag === undefined || args.flag === null) throw new KanbanError('kanban/bad-request', 'flag 需要 flag 值（传空串清除）')
-          const item = setFlag(db, domainKey, requireId(args.id), args.flag, sessionId)
+          const item = setFlag(db, domainKey, requireId(args.id), args.flag)
           if (item.flag === 'reject') return `#${item.id} 已标记「${flagLabel(item.flag)}」并收口`
           return item.flag ? `#${item.id} 已标记「${flagLabel(item.flag)}」` : `#${item.id} 已清除处置标记`
         }
         case 'note': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = appendNote(db, domainKey, requireId(args.id), args.text, sessionId)
+          const item = appendNote(db, domainKey, requireId(args.id), args.text)
           return `已给 #${item.id} 追加进度：${oneLine(args.text, 120)}`
         }
         case 'decide': {
@@ -1046,7 +983,7 @@ function buildTool(ctx, db) {
         }
         case 'decision_delete': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = deleteDecision(db, domainKey, requireId(args.decision_id), sessionId)
+          const item = deleteDecision(db, domainKey, requireId(args.decision_id))
           return `已删除决策，#${item.id} 现有决策 ${item.decisionCount} 条`
         }
         case 'delete': {
@@ -1055,7 +992,7 @@ function buildTool(ctx, db) {
         }
         case 'move_many': {
           touchDomain(db, domainKey, workspacePath, title)
-          const result = moveItems(db, domainKey, args.ids, args.status, sessionId)
+          const result = moveItems(db, domainKey, args.ids, args.status)
           return `已移动 ${result.moved} 条到「${statusLabel(statuses(), result.status)}」（共 ${result.count} 条）`
         }
         case 'delete_many': {
@@ -1064,22 +1001,22 @@ function buildTool(ctx, db) {
         }
         case 'subtask_add': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = addSubtask(db, domainKey, requireId(args.id), args.title, sessionId)
+          const item = addSubtask(db, domainKey, requireId(args.id), args.title)
           return `已给 #${item.id} 新增子任务，当前子任务 ${item.subtaskDone}/${item.subtaskTotal}`
         }
         case 'subtask_toggle': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = setSubtaskDone(db, domainKey, requireId(args.subtask), args.done, sessionId)
+          const item = setSubtaskDone(db, domainKey, requireId(args.subtask), args.done)
           return `#${item.id} 子任务 ${item.subtaskDone}/${item.subtaskTotal}`
         }
         case 'subtask_rename': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = renameSubtask(db, domainKey, requireId(args.subtask), args.title, sessionId)
+          const item = renameSubtask(db, domainKey, requireId(args.subtask), args.title)
           return `已重命名子任务，当前子任务 ${item.subtaskDone}/${item.subtaskTotal}`
         }
         case 'subtask_delete': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = deleteSubtask(db, domainKey, requireId(args.subtask), sessionId)
+          const item = deleteSubtask(db, domainKey, requireId(args.subtask))
           return `已删除子任务，当前子任务 ${item.subtaskDone}/${item.subtaskTotal}`
         }
         default:
@@ -1107,34 +1044,30 @@ function buildRpcHandler(ctx, db) {
       switch (method) {
         case 'snapshot':
           return ok(snapshot())
-        case 'history': {
-          const id = requireId(request.id)
-          return ok({ id, events: listEvents(db, id) })
-        }
         case 'add': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = addItem(db, domainKey, request, sessionId)
+          const item = addItem(db, domainKey, request)
           return ok({ item, snapshot: snapshot() })
         }
         case 'update': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = updateItem(db, domainKey, requireId(request.id), request, sessionId)
+          const item = updateItem(db, domainKey, requireId(request.id), request)
           return ok({ item, snapshot: snapshot() })
         }
         case 'move': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = moveItem(db, domainKey, requireId(request.id), request.status, sessionId)
+          const item = moveItem(db, domainKey, requireId(request.id), request.status)
           return ok({ item, snapshot: snapshot() })
         }
         case 'flag': {
           touchDomain(db, domainKey, workspacePath, title)
           if (request.flag === undefined || request.flag === null) throw new KanbanError('kanban/bad-request', 'flag 需要 flag 值（传空串清除）')
-          const item = setFlag(db, domainKey, requireId(request.id), request.flag, sessionId)
+          const item = setFlag(db, domainKey, requireId(request.id), request.flag)
           return ok({ item, snapshot: snapshot() })
         }
         case 'note': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = appendNote(db, domainKey, requireId(request.id), request.text, sessionId)
+          const item = appendNote(db, domainKey, requireId(request.id), request.text)
           return ok({ item, snapshot: snapshot() })
         }
         case 'decide': {
@@ -1144,7 +1077,7 @@ function buildRpcHandler(ctx, db) {
         }
         case 'decision_delete': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = deleteDecision(db, domainKey, requireId(request.decision_id), sessionId)
+          const item = deleteDecision(db, domainKey, requireId(request.decision_id))
           return ok({ item, snapshot: snapshot() })
         }
         case 'delete': {
@@ -1153,7 +1086,7 @@ function buildRpcHandler(ctx, db) {
         }
         case 'move_many': {
           touchDomain(db, domainKey, workspacePath, title)
-          const result = moveItems(db, domainKey, request.ids, request.status, sessionId)
+          const result = moveItems(db, domainKey, request.ids, request.status)
           return ok({ ...result, snapshot: snapshot() })
         }
         case 'delete_many': {
@@ -1162,22 +1095,22 @@ function buildRpcHandler(ctx, db) {
         }
         case 'subtask_add': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = addSubtask(db, domainKey, requireId(request.id), request.title, sessionId)
+          const item = addSubtask(db, domainKey, requireId(request.id), request.title)
           return ok({ item, snapshot: snapshot() })
         }
         case 'subtask_toggle': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = setSubtaskDone(db, domainKey, requireId(request.subtask), request.done, sessionId)
+          const item = setSubtaskDone(db, domainKey, requireId(request.subtask), request.done)
           return ok({ item, snapshot: snapshot() })
         }
         case 'subtask_rename': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = renameSubtask(db, domainKey, requireId(request.subtask), request.title, sessionId)
+          const item = renameSubtask(db, domainKey, requireId(request.subtask), request.title)
           return ok({ item, snapshot: snapshot() })
         }
         case 'subtask_delete': {
           touchDomain(db, domainKey, workspacePath, title)
-          const item = deleteSubtask(db, domainKey, requireId(request.subtask), sessionId)
+          const item = deleteSubtask(db, domainKey, requireId(request.subtask))
           return ok({ item, snapshot: snapshot() })
         }
         default:
