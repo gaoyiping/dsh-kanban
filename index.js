@@ -572,6 +572,8 @@ function addItem(db, domainKey, input) {
   const parentId = input.parent_id === undefined || input.parent_id === null || input.parent_id === ''
     ? null
     : requireId(input.parent_id)
+  // 子任务不允许单独标记共享：共享只能设在顶层条目上，子任务随父任务继承可见性。
+  if (parentId !== null && input.shared) throw new KanbanError('kanban/bad-request', '子任务不允许单独共享，共享随父任务继承')
   const at = Date.now()
   return withTransaction(db, () => {
     if (parentId !== null) {
@@ -590,6 +592,8 @@ function addItem(db, domainKey, input) {
 function updateItem(db, domainKey, id, input) {
   const existing = getItem(db, domainKey, id)
   if (!existing) throw new KanbanError('kanban/not-found', `条目 #${id} 不存在`)
+  // 子任务不允许单独标记共享；传 false 放行，便于清理历史遗留的 shared=1。
+  if (existing.parentId !== null && input.shared) throw new KanbanError('kanban/bad-request', '子任务不允许单独共享，共享随父任务继承')
   const nextTitle = input.title === undefined ? existing.title : cleanTitle(input.title)
   const nextNote = input.note === undefined ? existing.note : cleanNote(input.note)
   const nextShared = input.shared === undefined ? existing.shared : Boolean(input.shared)
@@ -888,7 +892,8 @@ function importItem(db, domainKey, payload, overwrite) {
       const position = nextPosition(db, node.status, parentId)
       const result = insertItem.run(
         domainKey, uid, parentId, node.title, node.status, node.flag, node.note,
-        node.shared ? 1 : 0, position, node.createdAt, node.updatedAt, node.closedAt,
+        // 子任务不允许单独共享：挂到父级下的节点（含被挂接的导入根）一律清掉 shared。
+        parentId === null && node.shared ? 1 : 0, position, node.createdAt, node.updatedAt, node.closedAt,
       )
       const id = Number(result.lastInsertRowid)
       imported++
@@ -1105,7 +1110,7 @@ function rpcError(code, message) {
 function buildTool(ctx, db) {
   return {
     name: 'kanban',
-    description: 'Read and update the current workspace\'s kanban board (local SQLite; columns keyed decide, todo, doing, review, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. Items form a task tree: top-level items have parent_id NULL, and subtasks are full items (same status, flag, note and decision fields) that hang under a parent via parent_id. "list" shows root items only and hides paused/shelved ones unless include_suspended is true; "get" returns one item with its nested subtask tree and decision history. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review. "flag" sets one disposition flag: pause (on hold), shelve (shelved) or reject (won\'t do; setting it closes the item as done); pass an empty string to clear it. pause/shelve items are hidden from the default view. Moving an item to done completes its open subtasks; deleting an item deletes its whole subtree. Items marked shared (shared: true on add/update) are visible in every workspace: sharing inherits to their subtasks, and edits or deletes apply to the same item everywhere. "export" serializes one item together with its full subtask tree and decision history as a portable JSON document (format dsh-kanban-item, version 1). "import" inserts such a document — passed as board (object or JSON string) — into the current workspace as one branch. Import identifies the branch only by its root item\'s uid: if that uid already exists locally, import returns the local and imported modification times without writing anything; retry with overwrite: true to delete the local item (with its subtasks and decisions) and insert the imported branch instead. Without a conflict the whole branch is inserted. Imported descendants always receive fresh uids; only the root keeps its uid. The board is scoped to the session\'s workspace directory.',
+    description: 'Read and update the current workspace\'s kanban board (local SQLite; columns keyed decide, todo, doing, review, done; their display names, order and colors are configurable in the kanban settings, so read the board once to see the current labels). Use it to record project progress so the next session knows where things stand. Items form a task tree: top-level items have parent_id NULL, and subtasks are full items (same status, flag, note and decision fields) that hang under a parent via parent_id. "list" shows root items only and hides paused/shelved ones unless include_suspended is true; "get" returns one item with its nested subtask tree and decision history. "note" appends one progress line; "update" replaces the whole note. "decide" appends one decision record (question/answer/decision) to an item\'s decision history — the durable basis for dispatching to subagents, acceptance and review. "flag" sets one disposition flag: pause (on hold), shelve (shelved) or reject (won\'t do; setting it closes the item as done); pass an empty string to clear it. pause/shelve items are hidden from the default view. Moving an item to done completes its open subtasks; deleting an item deletes its whole subtree. Items marked shared (shared: true on add/update; top-level items only — subtasks cannot be marked shared on their own) are visible in every workspace: sharing inherits to their subtasks, and edits or deletes apply to the same item everywhere. "export" serializes one item together with its full subtask tree and decision history as a portable JSON document (format dsh-kanban-item, version 1). "import" inserts such a document — passed as board (object or JSON string) — into the current workspace as one branch. Import identifies the branch only by its root item\'s uid: if that uid already exists locally, import returns the local and imported modification times without writing anything; retry with overwrite: true to delete the local item (with its subtasks and decisions) and insert the imported branch instead. Without a conflict the whole branch is inserted. Imported descendants always receive fresh uids; only the root keeps its uid. The board is scoped to the session\'s workspace directory.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1127,7 +1132,7 @@ function buildTool(ctx, db) {
         include_suspended: { type: 'boolean', description: 'For list: also show root items flagged pause or shelve (hidden by default).' },
         subtask: { type: 'integer', description: 'Subtask item id. Required for subtask_toggle, subtask_rename, subtask_delete (legacy aliases that operate on a child item).' },
         done: { type: 'boolean', description: 'Target done flag for subtask_toggle; omit to toggle.' },
-        shared: { type: 'boolean', description: 'For add/update: mark the item globally shared so it is visible in every workspace (sharing inherits to its subtasks). Optional; default false.' },
+        shared: { type: 'boolean', description: 'For add/update: mark the item globally shared so it is visible in every workspace (sharing inherits to its subtasks). Top-level items only; shared: true is rejected for subtasks (add with parent_id, or update of a child). Optional; default false.' },
         board: { anyOf: [{ type: 'object' }, { type: 'string' }], description: 'For import: the exported dsh-kanban-item document, as a JSON object or a JSON string (e.g. the text produced by export).' },
         overwrite: { type: 'boolean', description: 'For import: when the branch root uid already exists locally, pass true to replace the local item (and its subtasks and decisions) with the imported branch. Without it, a conflict is reported and nothing is written.' },
       },

@@ -32,7 +32,7 @@
 |---|---|---|
 | `list` | 列出根任务（可按 `filter` 过滤状态；默认不显示暂缓/搁置，`include_suspended: true` 显示） | — |
 | `get` | 看单条详情、嵌套子任务树、决策历史 | `id` |
-| `add` | 新增条目（`status` 默认 `decide`；`parent_id` 建子任务；`flag` 可选；`shared: true` 全局共享） | `title` |
+| `add` | 新增条目（`status` 默认 `decide`；`parent_id` 建子任务；`flag` 可选；`shared: true` 全局共享，仅顶层） | `title` |
 | `update` | 改标题 / 整段替换备注 / 开关 `shared` 全局共享 | `id` |
 | `move` | 改状态（5 状态）；父任务移到 `done` 时未完成子任务自动完成 | `id`、`status` |
 | `flag` | 设/清处置标记（`pause`/`shelve`/`reject`，空串清除）；`reject` 同时收口为 `done` | `id`、`flag` |
@@ -46,7 +46,7 @@
 | `export` | 导出单条条目（连同子任务树与决策历史）为 `dsh-kanban-item` JSON 文本 | `id` |
 | `import` | 导入 `dsh-kanban-item` 文档（`board`，对象或 JSON 字符串）；根 uid 冲突时返回冲突信息，传 `overwrite: true` 才覆盖 | `board` |
 
-`add` / `update` 可传 `shared: true|false` 控制全局共享（默认 false）；共享继承给子任务。`list` 与 `get` 中共享条目前会标 `[共享]`。
+`add` / `update` 可传 `shared: true|false` 控制全局共享（默认 false）；仅顶层条目可标记共享，子任务不允许单独共享（对子任务传 `shared: true` 会报错），共享继承给子任务。`list` 与 `get` 中共享条目前会标 `[共享]`。
 
 ## 导入/导出
 
@@ -54,7 +54,7 @@
 - 导出格式：`{ format, version, exportedAt, root }`；每个节点含 `uid / parentUid / title / status / flag / shared / note / createdAt / updatedAt / closedAt / decisions / children`（递归），决策含 `question / answer / decision / sessionId / createdAt`。
 - 导入只按分支根条目的 `uid` 判冲突：本地已存在同 uid 时返回双方修改时间与标题，不写入；选择覆盖（`overwrite: true`）会删除本地老条目（级联删除其子任务与决策）后插入导入分支，忽略则保持本地不变。
 - 冲突判定按整库（不限当前工作区）：`uid` 在整个数据库内唯一，所以同一数据库里把分支导入到另一个工作区同样会命中冲突；`overwrite: true` 会删除那个已存在的条目（可能在别的域），再插入到当前工作区。
-- 不冲突时整条分支全盘插入，保留导入的时间戳（`createdAt`/`updatedAt`/`closedAt`）、状态、处置标记与共享标记；子任务与决策随父整体替换，不做细粒度合并。
+- 不冲突时整条分支全盘插入，保留导入的时间戳（`createdAt`/`updatedAt`/`closedAt`）、状态、处置标记与共享标记（挂到父级下的节点共享标记一律清为不共享，含被挂接的导入根）；子任务与决策随父整体替换，不做细粒度合并。
 - 子级 uid 一律重新生成：导入只保留分支根条目的 uid，所有后代都换成新的随机 uid（父子挂接按导入时新生成的本地 id，不依赖导出文件里的子 uid），因此重复导入同一分支不会因子 uid 撞号。
 - 根条目的 `parentUid` 按 uid 在当前库查找本地父条目，找到则挂到其下，否则作为顶层插入。
 - 界面与 agent 工具入口：筛选条「导入」按钮（选 JSON 文件，冲突时弹窗选覆盖/忽略）、编辑弹窗「导出」按钮（导当前条，下载 JSON）；agent 用 `kanban` 工具的 `export` / `import` action。
